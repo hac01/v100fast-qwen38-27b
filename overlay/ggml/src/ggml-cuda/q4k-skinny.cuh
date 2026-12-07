@@ -41,6 +41,10 @@ bool ggml_cuda_q4k_skinny_mul_mat_gated(ggml_backend_cuda_context & ctx, const g
 // four repacked weights that share src1.
 bool ggml_cuda_q4k_skinny_mul_mat_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const src0s[4], ggml_tensor * const dsts[4], int n_nodes, const ggml_tensor * src1);
 
+// Qwen4 Volta HMMA.884 fused SILU(lo) -> MUL_MAT(Q6_K repacked hc_*_up [256, 4*n_embd]) -> DSV4_HC_PRE_GATED.
+bool ggml_cuda_q4k_skinny_hc_up_pre(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * silu_node, const ggml_tensor * mm_node, ggml_tensor * hc_pre_node);
+
 // GET_ROWS on a repacked weight: decodes the selected rows to float. Returns false if src0 is not repacked.
 bool ggml_cuda_q4k_skinny_get_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 

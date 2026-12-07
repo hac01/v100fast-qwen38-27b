@@ -1,9 +1,35 @@
 # Build & runtime outputs (never commit!)
 engine/
+engine-*/
 models/
 *.gguf
 *.log
 .v100fast.env
+.v100fast*.env
+.env
+.env.*
+api-key
+*.key
+
+# Profiling, benchmark dumps & local scratch notes
+HANDOFF.md
+*.nsys-rep
+*.sqlite
+*.ncu-rep
+*.qdrep
+bench_*.json
+bench_*.txt
+results/
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# OS, Python & editor artifacts
 .DS_Store
 __pycache__/
 *.pyc
+.vscode/
+.idea/
+*.swp
+*.swo

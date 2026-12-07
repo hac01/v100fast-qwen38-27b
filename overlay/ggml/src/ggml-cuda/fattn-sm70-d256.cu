@@ -702,6 +702,10 @@ bool ggml_cuda_sm70_d256_supported(int cc, const ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
+    if (dst->src[5] != nullptr || ggml_get_op_params_i32(dst, 4) > 0) {
+        sm70_d256_probe("REJECT: sparse or kv_rows attention", cc, Q, K, V, mask);
+        return false;
+    }
     if (Q->ne[0] != SM70_D256_D || K->ne[0] != SM70_D256_D || V->ne[0] != SM70_D256_D) {
         sm70_d256_probe("REJECT: head_dim != 256", cc, Q, K, V, mask);
         return false;

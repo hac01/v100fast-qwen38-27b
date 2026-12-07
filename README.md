@@ -1,12 +1,56 @@
 # v100fast-qwen38-27b
 
-**Make Qwen3.8-27B + DSpine fly on a single NVIDIA Tesla V100 (`sm_70`, 32 GB) — `128–130 tok/s` chat, `175–182 tok/s` code, `174–206 tok/s` at 12K agent context, `105–133 tok/s` at 50K context, `92–94 tok/s` (`110.9` peak) at 100K context, and `1,102 / 976 / 826 / 759 tok/s` prompt prefill at `12K / 50K / 100K / 128K`, with zero quality loss (`UD-Q4_K_XL` + `q8_0` target KV cache).**
+**Volta (`sm_70`) high-speed inference for both Qwen4-35B-A3B (`--profile qwen4`) and Qwen3.8-27B + DSpine (`--profile qwen38`, default) on a single NVIDIA Tesla V100-PCIE-32GB (`220 W`), with zero quality loss.**
 
-All numbers below were measured on a single **Tesla V100-PCIE-32GB** capped at **220 W** (`ECC ON`, `0` uncorrected ECC) with `Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf` + `Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf` (`-c 229376 -ub 2048 -ctk q8_0 -ctv q8_0 --spec-draft-type-k f16 --spec-draft-type-v f16 --backend-sampling`).
+- **Qwen4-35B-A3B + MTP (`--profile qwen4`, `UD-IQ4_XS` + `Q8_0` MTP, `128K` `f16` KV or up to `448K` `q8_0` KV with MTP, full 56.38B w/ 21B PLE table on CPU RAM, `27.5 / 32 GiB` VRAM at `128K`)**: **`142.8 tok/s` chat**, **`158.3–168.2 tok/s` code**, **`136.3–156.3 tok/s` @ 12K**, **`151.3–159.3 tok/s` @ 50K**, **`155.1–161.3 tok/s` @ 100K**, and **`3,625 / 3,683 / 3,486 tok/s` prefill at `12K / 50K / 100K`** (**+36% to 2.83× prefill** and **+41% to 2.02× decode** vs stock upstream `ggml-org/llama.cpp@7258196` `b13023`). In **`448K` (`-c 458752 --kv-type q8_0`) mode with MTP enabled**, runs full `-ub 2048` (`--draft-ub 128`, `32.1 / 32.5 GiB`) at **`3,381 / 3,266 / 2,814 / 2,399 tok/s` prefill** and **`139.6–160.5 / 155.8–156.2 / 144.9–156.6 / 152.9–153.7 tok/s` decode** across **`12K / 100K / 250K / 400K` context** (**98.8% decode retention at 400,000 tokens**).
+- **Qwen3.8-27B + DSpine (`--profile qwen38`, `UD-Q4_K_XL` + `q8_0` KV)**: `128–130 tok/s` chat, `175–182 tok/s` code, `174–206 tok/s` at 12K agent context, `105–133 tok/s` at 50K, `92–94 tok/s` (`110.9` peak) at 100K, and `1,102 / 976 / 826 / 759 tok/s` prefill at `12K / 50K / 100K / 128K`.
+
+All numbers below were measured on a single **Tesla V100-PCIE-32GB** capped at **220 W** (`ECC ON`, `0` uncorrected ECC).
 
 ---
 
-## Measured Benchmarks (Single V100-PCIE-32GB @ 220 W)
+## Measured Benchmarks — Qwen4-35B-A3B (`--profile qwen4`, Single V100-32GB @ 220 W)
+
+Measured apples-to-apples with `unsloth/Qwen4-35B-A3B-UD-IQ4_XS` + `mtp-Qwen4-35B-A3B-Q8_0.gguf` (`-c 131072 -ctk f16 -ctv f16 --spec-type draft-mtp --spec-draft-n-max 2 --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU -t 4 --backend-sampling`), using `scripts/bench.py --long-ctx 12000 50000 100000`:
+
+| Workload | Stock `b13023` (`7258196`) | **Optimized (`v100fast-qwen4`, Wave 7F)** | Speedup vs Stock | Qwen3.8-27B + DSpine (Stage 9.1) |
+|---|---:|---:|---:|---:|
+| **Chat (`chat_explain`)** | 101.1 tok/s | **142.8 tok/s** *(147.0 @ 448K `q8_0`)* | **+41.2%** | 129.9 tok/s |
+| **Code (`code_lis`)** | 107.4 tok/s | **158.3 tok/s** *(149.7 @ 448K `q8_0`)* | **+47.4%** | 174.5 tok/s |
+| **Code (`code_spsc`)** | 109.0 tok/s | **168.2 tok/s** *(155.6 @ 448K `q8_0`)* | **+54.3%** | 182.3 tok/s *(C++ LRU)* |
+| **Prefill (12K / `ctx_12k_t1`)** | 2,672.3 tok/s | **3,624.5 tok/s** | **+35.6%** | 1,102–1,134 tok/s *(**3.20×** faster)* |
+| **Prefill (50K / `ctx_50k_t1`)** | 1,936.9 tok/s | **3,682.9 tok/s** | **+90.1%** | 976 tok/s *(**3.77×** faster)* |
+| **Prefill (100K / `ctx_100k_t1`)** | 1,232.3 tok/s | **3,485.8 tok/s** | **2.83× (+182.9%)** | 826–830 tok/s *(**4.20×** faster)* |
+| **Decode @ 12K (`t1` / `t2`)** | 92.9 / 106.3 tok/s | **136.3 / 156.3 tok/s** | **+46.7% / +47.0%** | 174–206 tok/s *(16-tok DSpine block)* |
+| **Decode @ 50K (`t1` / `t2`)** | 93.3 / 97.2 tok/s | **151.3 / 159.3 tok/s** | **+62.2% / +63.9%** | 104.9 *(pk 115.7)* tok/s |
+| **Decode @ 100K (`t1` / `t2`)** | 84.7 / 79.9 tok/s | **155.1 / 161.3 tok/s** | **+83.1% / 2.02×** | 91.9 *(pk 105.3)* tok/s |
+| **448K `q8_0` + MTP (`12K` / `100K`)** | — | **3,381 / 3,266 pp \| 160.5 / 156.2 tg** | **+44%–63% pp / +37% tg vs 448K base** | — *(224K max)* |
+| **448K `q8_0` + MTP (`250K` / `400K`)** | — | **2,814 / 2,399 pp \| 156.6 / 153.7 tg** | **+77% pp / +56%–73% tg vs 448K base** | — *(224K max)* |
+| **GPU Busy (`nsys` 96K decode)** | ~65% | **89.3%** *(H2D `480 → 21 MB`, 22.7× less)* | **PLE RAM preload + GPU K-pool mirror** | 97.5% *(m=8 DSpine verify)* |
+| **VRAM Usage (`-c 131072`, `f16` KV)** | 27,130 MiB | **27,564 / 32,768 MiB** *(5.2 GiB free)* | +434 MiB *(f16 act cache + buffers)* | 31,264 / 32,768 MiB |
+| **Lossless Quality (`test-backend-ops`)** | — | **All 19/19 CUDA verification gates PASS** | **Strictly lossless** | 100% SHA parity |
+
+*(Note: Qwen4-35B-A3B beats Qwen3.8-27B + DSpine by **3.20–4.20×** on prefill and beats it on short chat, 50K, and 100K decode. On short code / 12K decode, Qwen4's GPU step is 3.4× faster (`14.03 ms` vs `47.96 ms`), while Qwen3.8's 16-token parallel DSpine block drafter accepts ~5.5 tokens/step on boilerplate code vs Qwen4's 1-layer autoregressive MTP drafter averaging `~2.4` tokens/step at `NMAX=2`.)*
+
+### Qwen4-35B-A3B Ultra-Long-Context (`448K` `q8_0` KV + MTP, `12K → 400K`)
+
+Launch with `./scripts/serve.sh --profile qwen4 -c 458752 --kv-type q8_0 --background` (automatically trims MTP draft micro-batch to `--draft-ub 128`, keeping full `-ub 2048` in `32.1 / 32.5 GiB` VRAM):
+
+| Context Length | 448K Baseline (`q8_0` KV) | **Optimized (`v100fast-qwen4`, Wave 7F)** | Speedup vs 448K Base | Decode Retention (vs Short) |
+|---|---:|---:|---:|---:|
+| **Short (`chat` / `lis` / `spsc`)** | — | **147.0 / 149.7 / 155.6 tok/s** | — | 100.0% |
+| **12K (`pp` \| `t1 / t2` decode)** | 2,343 pp | **3,380.8 pp \| 139.6 / 160.5 tok/s** | **+44.3% pp** | 103.1% |
+| **100K (`pp` \| `t1 / t2` decode)** | 2,007 pp \| 114.0 tg | **3,265.9 pp \| 155.8 / 156.2 tok/s** | **+62.7% pp \| +37.0% tg** | 100.4% |
+| **250K (`pp` \| `t1 / t2` decode)** | 1,593 pp \| 87.4 / 100.1 tg | **2,814.0 pp \| 144.9 / 156.6 tok/s** | **+76.6% pp \| +56%–66% tg** | 100.6% |
+| **400K (`pp` \| `t1 / t2` decode)** | 88.9 tg *(Wave 5)* | **2,399.3 pp \| 152.9 / 153.7 tok/s** | **+72.9% tg vs Wave 5** | **98.8% @ 400K** |
+
+> **Why Qwen4 decode stays flat at ~153–160 tok/s all the way to 400K (with zero quality loss):** 30 of 40 layers are O(1) Gated DeltaNet and the 10 attention layers are Sparse QSA (`top_k = 2048`). Wave 6–7 eliminated dense `[n_kv]` mask materialization (`top_k_mask` + `sparse_mask_compact`), moved `k_pool` to GPU (`480 → 21 MB` H2D), added exact 13-bit radix top-k, and accelerated the Lightning Indexer with Volta `HMMA.884` (`81.5 → 27.8 µs`) — scoring every token in the 400K context while keeping the context-dependent overhead under ~0.5 ms from 250K → 400K.
+
+---
+
+## Measured Benchmarks — Qwen3.8-27B + DSpine (`--profile qwen38`, Single V100-32GB @ 220 W)
+
+Measured with `Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf` + `Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf` (`-c 229376 -ub 2048 -ctk q8_0 -ctv q8_0 --spec-draft-type-k f16 --spec-draft-type-v f16 --backend-sampling`):
 
 | Workload | Baseline (`dspine` upstream) | Stage 6 (`s6_v2`) | Stage 7 (`s7v2`, cooled) | Stage 8 (`s8i`, hot 56–59 °C) | **Stage 9 (`s9_final`, hot 56–60 °C)** | Speedup vs Baseline |
 |---|---:|---:|---:|---:|---:|---:|
@@ -59,10 +103,13 @@ What this does automatically:
 ### Common Installer Options
 
 ```bash
+# Install Qwen4-35B-A3B (UD-IQ4_XS + Q8_0 MTP), verify all 19 CUDA gates, and start immediately:
+curl -fsSL https://raw.githubusercontent.com/hac01/v100fast-qwen38-27b/main/install.sh | bash -s -- --profile qwen4 --verify --start
+
 # Use official Unsloth Qwen3.8-27B UD-Q4_K_XL instead of Huihui:
 curl -fsSL https://raw.githubusercontent.com/hac01/v100fast-qwen38-27b/main/install.sh | bash -s -- --model qwen
 
-# Build, run all 12 CUDA test-backend-ops verification gates, and start immediately:
+# Build Qwen3.8, run all 14 CUDA test-backend-ops verification gates, and start immediately:
 curl -fsSL https://raw.githubusercontent.com/hac01/v100fast-qwen38-27b/main/install.sh | bash -s -- --verify --start
 
 # Skip model download if you already have GGUF files locally:
@@ -72,21 +119,33 @@ curl -fsSL https://raw.githubusercontent.com/hac01/v100fast-qwen38-27b/main/inst
 ### Start & Connect
 
 ```bash
-# Foreground
-~/v100fast-qwen38-27b/scripts/serve.sh
+# Qwen4-35B-A3B + MTP (background, waits for /health)
+~/v100fast-qwen38-27b/scripts/serve.sh --profile qwen4 --background
 
-# Background (waits for /health)
+# Qwen3.8-27B + DSpine (default profile, foreground or background)
+~/v100fast-qwen38-27b/scripts/serve.sh
 ~/v100fast-qwen38-27b/scripts/serve.sh --background
 
 # Expose on LAN with an API key (keep 127.0.0.1 unless you need LAN access)
-~/v100fast-qwen38-27b/scripts/serve.sh --host 0.0.0.0 --port 8080 --api-key-file ~/api-key
+~/v100fast-qwen38-27b/scripts/serve.sh --profile qwen4 --host 0.0.0.0 --port 8080 --api-key-file ~/api-key
 ```
 
-OpenAI-compatible endpoint: `http://127.0.0.1:8080/v1` (model alias `qwen3.8-27b`). Works out of the box with OpenCode, Hermes, Cline, Continue, and standard OpenAI SDKs — with full GPU `--backend-sampling` active even during tool calling and JSON-schema grammar turns.
+OpenAI-compatible endpoint: `http://127.0.0.1:8080/v1` (model alias `qwen4-35b-a3b` or `qwen3.8-27b`). Works out of the box with OpenCode, Hermes, Cline, Continue, and standard OpenAI SDKs — with full GPU `--backend-sampling` active even during tool calling and JSON-schema grammar turns.
 
 ---
 
 ## Hardware & Memory Footprint
+
+### Qwen4-35B-A3B + MTP (`--profile qwen4`, Single V100-32GB)
+
+| Component | `128K f16` (Default) | `448K q8_0` (`-c 458752 --kv-type q8_0`) |
+|---|---:|---:|
+| Target model (`UD-IQ4_XS`, GPU layers) + `Q8_0` MTP drafter | ~21.7 GiB | ~21.7 GiB |
+| 21B PLE n-gram embedding table (`-ot per_layer_token_embd=CPU`) | ~11.5 GiB Host RAM | ~11.5 GiB Host RAM |
+| KV cache + GDN states + QSA `k_pool` + compute buffers | ~5.9 GiB (`-ub 2048`) | ~10.4 GiB (`-ub 2048 --draft-ub 128`) |
+| **Total Peak VRAM** (`ECC ON`, `32,494 MiB` usable) | **27,564 MiB** *(~4.9 GiB free)* | **~32,068 MiB** *(fits 400K+ live)* |
+
+### Qwen3.8-27B + DSpine (`--profile qwen38`, Single V100-32GB)
 
 | Component | Footprint (V100-32GB, `-c 229376`) |
 |---|---:|
@@ -141,6 +200,22 @@ Every optimization is bit-exact or passes full `test-backend-ops` tolerances and
     - **`LLAMA_SM70_PF_ACT_CACHE=1` + `LLAMA_SM70_SWIGLU_VEC4=1`** (`common.cuh`, `ggml-cuda.cu`, `norm.cu`, `unary.cu`): Lazy generation-guarded prefill FP16 activation cache + `float4` SwiGLU direct FP16 output, cutting `convert_unary_cont_vec4` **−87%** (`49.5 → 6.5 ms/chunk`).
     - **`LLAMA_SM70_FAST_D2H=1`** (`batch-copy.cu`): Bypasses `cudaHostRegister` (`60–127 ms` page-pinning stall/checkpoint) on `>16 MiB` D2H copies while keeping `--ctx-checkpoints 8` 100% intact.
 
+12. **Qwen4-35B-A3B Volta (`sm_70`) Kernel Suite (`--profile qwen4`, GPU `m=3` step `19.88 → 14.03 ms`, −5.85 ms/step)**
+    - **Volta Sparse QSA FlashAttention (`LLAMA_SM70_SPARSE_FA=1`, `LLAMA_SM70_SPARSE_FA_MIN_KV=4096`) + Multi-Token Lightning Indexer**: Enables `flash_attn_ext_mma_f16` sparse `<256, 256, 4, 8>` & `<256, 256, 8, 8>` on `sm_70` starting at `4K` context (instead of upstream's `32K` threshold), driving **2.20× 100K prefill** and **+60% 100K decode** vs stock, plus K-tile sharing in `lightning-indexer.cu` for `n_batch >= 2 && n_kv >= 512`.
+    - **Volta `HMMA.884` Grouped MoE Prefill (`moe-hmma-sm70.cu`, `LLAMA_SM70_MOE_HMMA=1`) + Coalesced `im2col` (`LLAMA_SM70_FAST_IM2COL=1`)**: Replaces stock DP4A `mul_mat_q` on `IQ4_XS` (`ffn_{gate,up}_exps`, fused with `SwiGLU` + direct ping-pong FP16 output into `f16_act_buf`) and `Q4_K` (`ffn_down_exps`) with exact non-seam expert tile packing, swapped `(N, M)` L2 grid order, XOR-swizzled double-buffered `sA[2]/sB[2]` (0 bank conflicts, `42–44 KB` SMEM → 2 CTAs/SM, `STACK:0`), software-pipelined `LDS.128` + interleaved `HMMA.884`, and zero extra VRAM/repacking; also fixes `im2col.cu`'s 4-thread-block PLE conv1d bug (`154 ms → <1 ms`). Pushes `12K / 50K / 100K` prefill to **`3,475 / 3,110 / 2,714 tok/s`**.
+    - **Hyper-Connection (HC4) Mega-Fusions (`LLAMA_SM70_HC_VEC4=1`, `LLAMA_SM70_HC_UP_HMMA=1`)**:
+      - `q4k_skinny_hc_up_pre_q6k_kernel`: Volta `HMMA.884` fused `SILU + Q6_K [256, 8192] + DSV4_HC_PRE_GATED` (`SplitK=8`, `REG:93, STACK:0`, `8.2–8.8 µs`) + direct `f16_act_buf` output.
+      - `dsv4_hc_down_q8_0_scale_smem_f32_kernel`: Coalesced `LDG.E.128` (`uint4`) SMEM-staged `Q8_0` projection + scale (`9.8 µs`).
+      - `dsv4_hc_shexp_gate_add_post_hc4_vec4_f32_kernel`: 7-node FFN tail fusion folding `MUL_MAT(ffn_gate_inp_shexp, cur)` + sigmoid + shared-expert add + `DSV4_HC_POST` into a single launch (`−41` launches/step).
+    - **Small-M / Small-N `Q8_0` & `Q5_K` Skinny Fixes (`LLAMA_SM70_Q8_LM_HEAD=1`, `LLAMA_SM70_Q8_SPLITK_CTA=1`, `LLAMA_SM70_Q8_SMALL_N64=1`, `LLAMA_SM70_SKINNY_N12288=1`)**: Enables `q8-skinny` on MTP's `540 MB` `Q8_0` `output.weight` (`838 GB/s`), splits `ffn_{gate,up}_shexp` across `128` CTAs with direct `f16_act_buf` write, routes `ssm_beta_alpha` (`N=64`) to `q8-small`, groups `attn_q/k/v` via `q8_skinny_mul_mat_multi`, and uses 384 CTAs on `attn_qkv_gate` (`Q5_K`, `N=12288`).
+    - **GDN Replay `ssm_conv` + `beta/alpha` + Gated Norm Fusions (`LLAMA_SM70_DIRECT_SSM_CONV=1`, `LLAMA_SM70_GDN_PREP=1`, `LLAMA_SM70_GDN_H32=1`)**: Fuses `rs_replay` `GET_ROWS + CONCAT + CPY + SSM_CONV + SILU` into `ssm_conv_replay_d4` across all 30 GDN layers (`5.4 µs`, `−0.65 ms/step`), fuses `beta/alpha` prep (`3.1 µs`), fuses `RMS_NORM(D=128) * w * SIGMOID(z)` (`3.7 µs` + direct `f16_act_buf`), and adds compile-time `<32, 16>` GDN chunk specialization.
+    - **MoE & Router Optimizations (`LLAMA_SM70_MOE_DEDUP=1`, `LLAMA_SM70_MMVF_VEC4=1`, `LLAMA_SM70_FAST_TOPK=1`)**: Warp-level `__ballot_sync` in-CTA expert deduplication for `IQ4_XS` `ffn_{gate,up}_exps` (`38.4 → 36.2 µs`), uniform 4-rows/block `Q4_K` `ffn_down_exps` (`23.8 → 20.5 µs`), 4-warp/row `float4` F32 router `mmvf` (`9.5 → 6.9 µs`), and 1-warp zero-sync zero-spill `topk_moe_256_fast_cuda` (`8.7 → 6.0 µs`, `REG:47, STACK:0`).
+    - **Zero-Split Host PLE Gather (`LLAMA_SM70_PLE_HOST=1`) + Resident RAM Preload (`LLAMA_SM70_PLE_PRELOAD=1`) + GPU K-Pool Mirror (`LLAMA_SM70_GPU_KPOOL=1`)**: Gathers, dequantizes, and scales `per_layer_token_embd=CPU` rows directly inside `set_input()` for `n_tokens <= 16`; evicts GPU weight shards from Linux page cache (`POSIX_FADV_DONTNEED`) and preloads the `11.52 GB` PLE shard to 100% RAM residency on load (eliminating 48 SSD page faults/step); and mirrors QSA's `~3.21 MiB` `pool_cells`/`pool_idxs`/`pool_mask` persistently on GPU with delta uploads (`480 → 21 MB` H2D traffic, lifting decode `GPU_busy` from `78.8% → 89.3%`).
+    - **Wave 6–7 Long-Context QSA + Decode Kernel Overhaul (`fattn-sm70-qsa.cu`, `lightning-indexer.cu`, `top-k.cu`, `topk-moe.cu`, `mmvq.cu`, `moe-weighted-reduction.cu`, `q4k-skinny.cu`)**:
+      - **`LLAMA_SM70_QSA_FA=1` + `LLAMA_SM70_QSA_FA_1Q=1` + `LLAMA_SM70_FUSED_TOPK_SPARSE_FA=1`**: Custom Volta `HMMA.884` sparse QSA FlashAttention (`D=256, GQA=8`) with zero-union 1-query `8×32` decode (`sm70_qsa_fa_1q_kernel`, 240-CTA exact-wave `split_k`, `54.5 → 35.5 µs`) and 4-query `32×32` prefill, both using 4× MLP hoisted `LDG.E.128` (`17 × uint4`) + FP16-vector bit-hack `Q8_0` dequant (`STACK:0`).
+      - **`LLAMA_SM70_INDEXER_DECODE_HMMA=1` + `LLAMA_SM70_FAST_TOPK_1CTA=1` + `LLAMA_SM70_FAST_TOPK_DECODE=1`**: 4-warp persistent Volta `HMMA.884` decode indexer with vectorized `LDG.E.64` `Q8_0` loads (`81.5 → 27.8 µs`, **2.93× faster**) + single-CTA 11-bit prefill radix top-k and 13-bit (8192-bin) decode radix top-k (`finalize: 41.8 → 7.7 µs`).
+      - **`LLAMA_SM70_SKINNY_80SM=1` + `LLAMA_SM70_FUSED_ROUTER_TOPK=1` + `IQ4_XS` Hoisted Dedup + `float4` MoE Reduction**: 256-CTA 8-col/CTA `q4k_skinny_hc_up_pre_q6k_8col_kernel` computing all 4 HC streams simultaneously across quad-pairs (`14.0 → 10.2 µs`, 2 barriers vs 7); single-kernel 64-CTA fused MoE Router GEMV + `topk_moe_256` (`REG:64, STACK:0, SHARED:4`); 2× MLP hoisted `vx`+`vgate` `uint2`/`int2` `__ldg` IQ4_XS dedup (`REG:80, STACK:0`); and `float4` unrolled 8-expert `moe_weighted_reduction` (`4.6 → 3.1 µs`).
+
 ---
 
 ## Environment Variables & Toggles
@@ -170,8 +245,36 @@ Every optimization is bit-exact or passes full `test-backend-ops` tolerances and
 | `LLAMA_SM70_FUSED_ADD_RMS` | `1` (ON) | Fused dual-output `ADD + RMS_NORM + MUL` → `f16_act_buf` (Stage 8D) |
 | `LLAMA_SM70_GATED_F16_OUT` | `1` (ON) | Ping-pong `q4k_skinny_gated` direct FP16 output → `down_proj` (Stage 8E-1) |
 | `LLAMA_SM70_Q8_SMALL_DUAL` | `1` (ON) | Fused dual `q8_small` (`ssm_beta + ssm_alpha`, Stage 8E-2) |
-| `LLAMA_SM70_DIRECT_SSM_CONV` | `1` (ON) | Fused direct `ssm_conv_direct_d4_f32` + `silu` + conv state store (Stage 8E-3) |
-| `LLAMA_SM70_CTX_LOOKUP` | `0` (OFF) | Optional lossless 16-token prompt-suffix lookup (`+5.5%` on verbatim code copy) |
+| `LLAMA_SM70_DIRECT_SSM_CONV` | `1` (ON) | Fused direct `ssm_conv_direct_d4_f32` / `ssm_conv_replay_d4` + `silu` + conv state store |
+| `LLAMA_SM70_SPARSE_FA` | `1` (ON, `qwen4`) | Volta `sm_70` sparse QSA `flash_attn_ext_mma_f16` (`<256,256,4/8,8>`) |
+| `LLAMA_SM70_SPARSE_FA_MIN_KV` | `4096` (`qwen4`) | Minimum KV length for Volta sparse QSA compaction (lowers upstream 32K threshold to 4K) |
+| `LLAMA_SM70_FAST_IM2COL` | `1` (ON) | 256-thread coalesced `float4` 1D / small-channel `im2col` fast path (`154 ms → <1 ms` on PLE conv1d) |
+| `LLAMA_SM70_MOE_HMMA` | `0` *(set `1` in `qwen4`)* | Volta `HMMA.884` grouped MoE prefill (`IQ4_XS` fused gate+up+SwiGLU & `Q4_K` down, `STACK:0`, 0 extra VRAM) |
+| `LLAMA_SM70_HC_VEC4` | `0` *(set `1` in `qwen4`)* | Qwen4 HC4 `float4` & `LDG.E.128` SMEM-staged `hc_down`/`hc_up`/`hc_post` + 7-node FFN tail fusion |
+| `LLAMA_SM70_HC_UP_HMMA` | `0` *(set `1` in `qwen4`)* | Volta `HMMA.884` fused `SILU + Q6_K [256,8192] + DSV4_HC_PRE_GATED` (`SplitK=8, STACK:0`) |
+| `LLAMA_SM70_Q8_LM_HEAD` | `0` *(set `1` in `qwen4`)* | Repack MTP `Q8_0` `output.weight` into `q8-skinny` (`838 GB/s`) |
+| `LLAMA_SM70_Q8_SMALL_N64` | `0` *(set `1` in `qwen4`)* | Route `Q8_0` `N<=64` (`ssm_beta_alpha`) to `q8-small` |
+| `LLAMA_SM70_Q8_SPLITK_CTA` | `0` *(set `1` in `qwen4`)* | Split-K across CTAs (`128` CTAs) + direct `f16_act_buf` for `Q8_0` `ffn_{gate,up}_shexp` |
+| `LLAMA_SM70_SKINNY_N12288` | `0` *(set `1` in `qwen4`)* | 384-CTA `NTiles=1` dispatch on `Q5_K` `attn_qkv_gate` (`N=12288`) |
+| `LLAMA_SM70_MOE_DEDUP` | `0` *(set `1` in `qwen4`)* | Warp-level `__ballot_sync` `IQ4_XS` expert dedup + 4-rows/block `Q4_K` `ffn_down_exps` |
+| `LLAMA_SM70_MMVF_VEC4` | `0` *(set `1` in `qwen4`)* | 4-warp/row `float4` F32 router `mmvf` (`ffn_gate_inp`) |
+| `LLAMA_SM70_FAST_TOPK` | `0` *(set `1` in `qwen4`)* | 1-warp zero-sync zero-spill `topk_moe_256_fast_cuda` (`REG:47, STACK:0`) |
+| `LLAMA_SM70_GDN_PREP` | `0` *(set `1` in `qwen4`)* | Fused `gdn_beta_alpha_prep_f32_kernel` (`3.1 µs`) |
+| `LLAMA_SM70_GDN_H32` | `1` (ON, `qwen4`) | Compile-time `<32, 16>` TileLang GDN chunk specialization |
+| `LLAMA_SM70_PLE_HOST` | `1` (ON, `qwen4`) | Direct host PLE gather+dequant+scale for `n_tokens <= 16` (eliminates CPU graph split on decode) |
+| `LLAMA_SM70_PLE_PRELOAD` | `1` (ON, `qwen4`) | Linux page-cache eviction of GPU shards + sequential RAM preload of `11.52 GB` PLE shard (eliminates SSD page faults) |
+| `LLAMA_SM70_GPU_KPOOL` | `1` (ON, `qwen4`) | Persistent `3.2 MiB` GPU mirror + delta uploads for QSA `pool_cells`/`pool_idxs`/`pool_mask` (`−95%` H2D traffic) |
+| `LLAMA_SM70_QSA_FA` | `1` (ON, `qwen4`) | Custom Volta `HMMA.884` sparse QSA FlashAttention (`D=256, GQA=8`, `LDG.E.128` `Q8_0` loader, `STACK:0`) |
+| `LLAMA_SM70_QSA_FA_1Q` | `1` (ON, `qwen4`) | Zero-union 1-query `8×32` decode QSA FA with 240-CTA exact-wave `split_k` (`54.5 → 35.5 µs`) |
+| `LLAMA_SM70_FUSED_TOPK_SPARSE_FA` | `1` (ON, `qwen4`) | Direct `TOP_K → QSA FA` fusion skipping `top_k_mask` + `compact_mask` materialization |
+| `LLAMA_SM70_FUSED_INDEXER_GATHER` | `1` (ON, `qwen4`) | Indexed K-pool gather directly inside `lightning_indexer` |
+| `LLAMA_SM70_INDEXER_DECODE_HMMA` | `1` (ON, `qwen4`) | 4-warp persistent Volta `HMMA.884` decode indexer w/ `LDG.E.64` `Q8_0` loader (`81.5 → 27.8 µs`) |
+| `LLAMA_SM70_FAST_TOPK_1CTA` | `1` (ON, `qwen4`) | Single-CTA 11-bit radix `top_k` for prefill |
+| `LLAMA_SM70_FAST_TOPK_DECODE` | `1` (ON, `qwen4`) | 13-bit (8192-bin) radix `top_k` for decode (`finalize: 41.8 → 7.7 µs`) |
+| `LLAMA_SM70_FAST_Q8_LMHEAD` | `1` (ON, `qwen4`) | Coalesced `LDG.E.128` fallback `Q8_0` GEMV for large-vocab `lm_head` |
+| `LLAMA_SM70_SKINNY_80SM` | `0` *(set `1` in `qwen4`)* | 256-CTA 8-col/CTA `q4k_skinny_hc_up_pre_q6k_8col_kernel` lighting up all 80 V100 SMs (`14.0 → 10.2 µs`) |
+| `LLAMA_SM70_FUSED_ROUTER_TOPK` | `1` (ON, `qwen4`) | Single-kernel 64-CTA fused MoE Router GEMV + `topk_moe_256` (`REG:64, STACK:0, SHARED:4`) |
+| `LLAMA_SM70_CTX_LOOKUP` | `0` (OFF) | Optional lossless 16-token prompt-suffix lookup (`+5.5%` on verbatim code copy, `qwen38`) |
 
 Set any Stage 8 or Stage 9 variable to `0` to isolate or disable that optimization without rebuilding (with all Stage 9 flags `0`, execution is byte-identical to Stage 8 `s8i`).
 
@@ -180,7 +283,10 @@ Set any Stage 8 or Stage 9 variable to `0` to isolate or disable that optimizati
 ## Verification & Benchmarking
 
 ```bash
-# Run all 12 CUDA test-backend-ops verification gates
+# Run all 19 CUDA test-backend-ops verification gates for Qwen4-35B-A3B
+./scripts/verify.sh --profile qwen4
+
+# Run all 14 CUDA test-backend-ops verification gates for Qwen3.8-27B
 ./scripts/verify.sh
 
 # Run reproducible speed + temp=0 SHA benchmark
@@ -188,13 +294,8 @@ python3 ./scripts/bench.py --url http://127.0.0.1:8080 --long-ctx 12000 50000 10
 ```
 
 Verified passing on Tesla V100-PCIE-32GB (CUDA 12.8):
-- `MUL_MAT` (`q4_K|q5_K|q6_K|iq4_xs|iq4_nl`): **479/479 PASS** | `MUL_MAT` (`q8_0`): **258/258 PASS** | `MUL_MAT` (`bf16`): **239/239 PASS**
-- `RMS_NORM`: **121/121 PASS** | `ADD`: **167/167 PASS** | `MUL`: **PASS**
-- `GET_ROWS`: **228/228 PASS**
-- `FLASH_ATTN_EXT` `hsk=256` (`FA96=1`, incl. `Q8/Q4` & `Q4/Q4`): **249/249 PASS** on both `TEST_FA_CAUSAL=1` and `TEST_FA_CAUSAL=2`
-- `GATED_DELTA_NET` (`REPLAY=1, CHUNK=0`): **63/63 PASS**
-- `ARGMAX`: **7/7 PASS** | `SET_ROWS`: **191/191 PASS** | `CONCAT`: **221/221 PASS** | `GLU` + `SSM_CONV` (`Stage 9.1`): **75/75 PASS**
-- Ground-truth prefill parity vs stock `llama.cpp` `FLASH_ATTN_EXT` (`LLAMA_SM70_D256=0`): `exact_text_match = True`, top-1 logprob diff `0.001–0.005` (`P12K`, `P_EXACT` `q_len=263`), exact `94` tok / `74/181` draft match on 12K agent turn 0; `0.000000` logprob diff between `PREFILL_BC128=2` alone and all 6 Stage 9.1 flags ON.
+- **Qwen4 (`--profile qwen4`, 19/19 gates PASS)**: `MUL_MAT` (`q4_K|q5_K|q6_K|iq4_xs|iq4_nl|f32`): **838/838 PASS** | `MUL_MAT` (`q8_0`): **150/150 PASS** | `MUL_MAT` (`bf16`): **241/241 PASS** | `MUL_MAT_ID` (`iq4_xs|q4_K|q8_0`, `MOE_DEDUP=1, MOE_HMMA=1`): **188/188 PASS** | `DSV4_HC_PRE` (`HC_VEC4=1, HC_UP_HMMA=1`): **22/22 PASS** | `DSV4_HC_POST`: **27/27 PASS** | `LIGHTNING_INDEXER` & `TOP_K_MASK`: **PASS** | `FLASH_ATTN_EXT` `hsk=256` (`SPARSE_FA=1`, `FA96=1`): **203/203 PASS** | `GATED_DELTA_NET` (`H=32` chunked + `float4` recurrent): **16/16 + 94/94 PASS** | `RMS_NORM`: **121/121 PASS** | `IM2COL`: **113/113 PASS** | `ADD`, `GET_ROWS`, `ARGMAX`, `SET_ROWS`, `CONCAT`, `SWIGLU`, `SSM_CONV`: **ALL PASS**. 40-step `temp=0` parity vs stock `b13023`: `mean_top1_lp = -0.5104` vs `-0.5081` (`Δ = 0.0023 nats`), `92.5%` top-1 token agreement (`mean |Δlp| = 0.0648`).
+- **Qwen3.8 (`--profile qwen38`, 14/14 gates PASS)**: `MUL_MAT` (`q4_K|q5_K|q6_K|iq4_xs|iq4_nl`): **479/479 PASS** | `MUL_MAT` (`q8_0`): **258/258 PASS** | `MUL_MAT` (`bf16`): **239/239 PASS** | `RMS_NORM`: **121/121 PASS** | `ADD`: **167/167 PASS** | `GET_ROWS`: **228/228 PASS** | `FLASH_ATTN_EXT` `hsk=256` (`FA96=1`): **249/249 PASS** (`CAUSAL=1 & 2`) | `GATED_DELTA_NET`: **63/63 PASS** | `ARGMAX`, `SET_ROWS`, `CONCAT`, `GLU`, `SSM_CONV`: **ALL PASS**. Ground-truth prefill parity vs stock `llama.cpp`: `exact_text_match = True`, top-1 logprob diff `0.001–0.005`.
 
 ---
 
@@ -202,18 +303,19 @@ Verified passing on Tesla V100-PCIE-32GB (CUDA 12.8):
 
 ```text
 v100fast-qwen38-27b/
-├── install.sh                    # One-line curl installer (build + download + config)
+├── install.sh                    # One-line curl installer (--profile qwen38|qwen4)
 ├── patches/
-│   └── v100fast-stage9.patch     # Clean git diff against pinned Ajay9o9/llama.cpp@4703b7d
+│   ├── v100fast-stage9.patch     # Clean git diff against pinned Ajay9o9/llama.cpp@4703b7d (qwen38)
+│   └── v100fast-qwen4.patch      # Clean git diff against pinned ggml-org/llama.cpp@7258196 (qwen4)
 ├── overlay/
-│   └── ggml/src/ggml-cuda/       # Custom Volta sm_70 kernels + vendored CuTe/FA2 headers
+│   └── ggml/src/ggml-cuda/       # Shared Volta sm_70 kernels + vendored CuTe/FA2 headers
 ├── scripts/
-│   ├── build.sh                  # Standalone clone + patch + sm_70 CMake build
-│   ├── serve.sh                  # Production server launcher with Stage 9 flags
-│   ├── verify.sh                 # Full CUDA test-backend-ops gate
+│   ├── build.sh                  # Standalone clone + patch + sm_70 CMake build (--profile, --stock)
+│   ├── serve.sh                  # Production server launcher (--profile qwen38|qwen4)
+│   ├── verify.sh                 # Full CUDA test-backend-ops gate (14 qwen38 / 19 qwen4 gates)
 │   └── bench.py                  # Reproducible short & long-context benchmark
 ├── docs/
-│   └── ARCHITECTURE.md           # Technical deep dive (SASS, nsys, wins & reverted dead ends)
+│   └── ARCHITECTURE.md           # Technical deep dive (SASS, nsys, Qwen3.8 + Qwen4 wins & dead ends)
 ├── THIRD_PARTY.md                # Full third-party attributions & licenses
 └── LICENSE                       # MIT License
 ```

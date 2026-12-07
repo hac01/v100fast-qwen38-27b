@@ -1249,6 +1249,242 @@ __global__ void q4k_skinny_nt_kernel(
 #endif
 }
 
+// Qwen4 Volta HMMA.884 fused SILU(lo) -> Q6_K [256, 4*n_embd] -> DSV4_HC_PRE_GATED (+ optional f16_act_buf).
+// SplitK = 8 (1 sub-block per warp, zero K-loop), grid = n_embd / 32 = 64 CTAs, handles m = 1..8 in 1 tensor-core pass.
+template <bool WRITE_F16>
+__launch_bounds__(256, 2)
+static __global__ void q4k_skinny_hc_up_pre_q6k_kernel(
+        const uint8_t * __restrict__ codes,
+        const float   * __restrict__ lo_in,
+        const float   * __restrict__ xn,
+        float         * __restrict__ dst,
+        half          * __restrict__ dst_f16,
+        const int64_t s_lo1,
+        const int     n_embd,
+        const int     m,
+        const float   scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    using codec = qskinny_codec<GGML_TYPE_Q6_K>;
+    __shared__ half  s_in[8][256];
+    __shared__ float partials[8][256];
+
+    const int tid      = threadIdx.x;
+    const int lane     = tid & 31;
+    const int warp     = tid >> 5;   // 0..7 == sub_block (K = 256 -> 8 sub-blocks)
+    const int quadpair = (lane >> 2) & 3;
+    const int row      = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int group    = warp << 1;
+
+    for (int t = 0; t < m; ++t) {
+        const float v = lo_in[(int64_t) t * s_lo1 + tid];
+        s_in[t][tid] = __float2half(v / (1.0f + __expf(-v)));
+    }
+    __syncthreads();
+
+    uint4 in[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        in[j] = make_uint4(0, 0, 0, 0);
+    }
+    if (row < m) {
+        const half * in_row = &s_in[row][group * 16];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            in[j] = *reinterpret_cast<const uint4 *>(in_row + 8 * j);
+        }
+    }
+
+    const int n          = 4 * n_embd;
+    const int n_tiles_hc = n_embd >> 5;
+    const size_t tile_bytes = (size_t) 16 * 32 * codec::record_bytes;
+    const uint8_t * meta_base = codes + codec::codes_bytes((size_t) n, 256u);
+
+    typename codec::meta_t meta[4];
+    qskinny_code recs[4][2];
+#pragma unroll
+    for (int ih = 0; ih < 4; ++ih) {
+        const int tile_idx = (int) blockIdx.x + ih * n_tiles_hc;
+        meta[ih]    = codec::load_meta(meta_base + (size_t) codec::meta_bytes * ((size_t) tile_idx * 32 + lane));
+        const uint8_t * cb = codes + (size_t) tile_idx * tile_bytes;
+        recs[ih][0] = qskinny_load_group_record<GGML_TYPE_Q6_K>(cb + (size_t) (group + 0) * 32 * codec::record_bytes, lane);
+        recs[ih][1] = qskinny_load_group_record<GGML_TYPE_Q6_K>(cb + (size_t) (group + 1) * 32 * codec::record_bytes, lane);
+    }
+
+    const unsigned * a0 = reinterpret_cast<const unsigned *>(&in[0]);
+    const unsigned * a1 = reinterpret_cast<const unsigned *>(&in[1]);
+    const unsigned * a2 = reinterpret_cast<const unsigned *>(&in[2]);
+    const unsigned * a3 = reinterpret_cast<const unsigned *>(&in[3]);
+
+    const int out_row = tid >> 5;
+    const int out_col = tid & 31;
+    const int col     = (int) blockIdx.x * 32 + out_col;
+    float acc_hc = 0.0f;
+
+#pragma unroll
+    for (int ih = 0; ih < 4; ++ih) {
+        float accum[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        half2 weights[16];
+        codec::decode(recs[ih], meta[ih], warp, weights);
+        const unsigned * b = reinterpret_cast<const unsigned *>(weights);
+        Q4K_SKINNY_MMA_8N8K4(accum, a0[0], a0[1], b[0],  b[1]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a0[2], a0[3], b[2],  b[3]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a1[0], a1[1], b[4],  b[5]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a1[2], a1[3], b[6],  b[7]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a2[0], a2[1], b[8],  b[9]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a2[2], a2[3], b[10], b[11]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a3[0], a3[1], b[12], b[13]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a3[2], a3[3], b[14], b[15]);
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+            const int c = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+            partials[warp][r * 32 + quadpair * 8 + c] = accum[i];
+        }
+        __syncthreads();
+        if (out_row < m) {
+            float g = 0.0f;
+#pragma unroll
+            for (int kw = 0; kw < 8; ++kw) {
+                g += partials[kw][tid];
+            }
+            acc_hc += xn[((int64_t) out_row * 4 + ih) * n_embd + col] / (1.0f + __expf(-g));
+        }
+        if (ih < 3) {
+            __syncthreads();
+        }
+    }
+
+    if (out_row < m) {
+        const float out = acc_hc * scale;
+        const int64_t idx = (int64_t) out_row * n_embd + col;
+        dst[idx] = out;
+        if constexpr (WRITE_F16) {
+            dst_f16[idx] = __float2half(out);
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+    GGML_UNUSED_VARS(codes, lo_in, xn, dst, dst_f16, s_lo1, n_embd, m, scale);
+#endif
+}
+
+// Wave 7E-1: 80-SM 8-col/CTA Qwen4 HC-up-pre Q6_K kernel (grid = n_embd / 8 = 256 CTAs vs 64 CTAs).
+// Maps the 4 quad-pairs of each warp to the 4 HC streams (ih = 0..3) simultaneously for 8 output cols:
+// - 4x more CTAs (lights up all 80 V100 SMs at 3.2 CTAs/SM instead of leaving 16 SMs idle)
+// - 4x fewer registers per thread (1 meta + 2 recs instead of 4 meta + 8 recs -> 4 CTAs/SM occupancy)
+// - 2 barriers total instead of 7 + warp-shuffle HC stream reduction (bit-exact deterministic order)
+template <bool WRITE_F16>
+__launch_bounds__(256, 4)
+static __global__ void q4k_skinny_hc_up_pre_q6k_8col_kernel(
+        const uint8_t * __restrict__ codes,
+        const float   * __restrict__ lo_in,
+        const float   * __restrict__ xn,
+        float         * __restrict__ dst,
+        half          * __restrict__ dst_f16,
+        const int64_t s_lo1,
+        const int     n_embd,
+        const int     m,
+        const float   scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    using codec = qskinny_codec<GGML_TYPE_Q6_K>;
+    __shared__ half  s_in[8][256];
+    __shared__ float partials[8][256];
+
+    const int tid      = threadIdx.x;
+    const int lane     = tid & 31;
+    const int warp     = tid >> 5;   // 0..7 == sub_block (K = 256 -> 8 sub-blocks)
+    const int quadpair = (lane >> 2) & 3; // 0..3 == ih (HC stream!)
+    const int row      = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int group    = warp << 1;
+
+    for (int t = 0; t < m; ++t) {
+        const float v = lo_in[(int64_t) t * s_lo1 + tid];
+        s_in[t][tid] = __float2half(v / (1.0f + __expf(-v)));
+    }
+    __syncthreads();
+
+    uint4 in[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        in[j] = make_uint4(0, 0, 0, 0);
+    }
+    if (row < m) {
+        const half * in_row = &s_in[row][group * 16];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            in[j] = *reinterpret_cast<const uint4 *>(in_row + 8 * j);
+        }
+    }
+
+    const int n          = 4 * n_embd;
+    const int n_tiles_hc = n_embd >> 5;
+    const int tile_col   = (int) blockIdx.x >> 2;
+    const int sub_qp     = (int) blockIdx.x & 3;
+    const int src_lane   = (sub_qp << 2) | (lane & 19);
+    const int tile_idx   = tile_col + quadpair * n_tiles_hc;
+
+    const size_t tile_bytes = (size_t) 16 * 32 * codec::record_bytes;
+    const uint8_t * meta_base = codes + codec::codes_bytes((size_t) n, 256u);
+    const typename codec::meta_t meta = codec::load_meta(meta_base + (size_t) codec::meta_bytes * ((size_t) tile_idx * 32 + src_lane));
+    const uint8_t * cb = codes + (size_t) tile_idx * tile_bytes;
+    qskinny_code recs[2];
+    recs[0] = qskinny_load_group_record<GGML_TYPE_Q6_K>(cb + (size_t) (group + 0) * 32 * codec::record_bytes, src_lane);
+    recs[1] = qskinny_load_group_record<GGML_TYPE_Q6_K>(cb + (size_t) (group + 1) * 32 * codec::record_bytes, src_lane);
+
+    const unsigned * a0 = reinterpret_cast<const unsigned *>(&in[0]);
+    const unsigned * a1 = reinterpret_cast<const unsigned *>(&in[1]);
+    const unsigned * a2 = reinterpret_cast<const unsigned *>(&in[2]);
+    const unsigned * a3 = reinterpret_cast<const unsigned *>(&in[3]);
+
+    float accum[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    half2 weights[16];
+    codec::decode(recs, meta, warp, weights);
+    const unsigned * b = reinterpret_cast<const unsigned *>(weights);
+    Q4K_SKINNY_MMA_8N8K4(accum, a0[0], a0[1], b[0],  b[1]);
+    Q4K_SKINNY_MMA_8N8K4(accum, a0[2], a0[3], b[2],  b[3]);
+    Q4K_SKINNY_MMA_8N8K4(accum, a1[0], a1[1], b[4],  b[5]);
+    Q4K_SKINNY_MMA_8N8K4(accum, a1[2], a1[3], b[6],  b[7]);
+    Q4K_SKINNY_MMA_8N8K4(accum, a2[0], a2[1], b[8],  b[9]);
+    Q4K_SKINNY_MMA_8N8K4(accum, a2[2], a2[3], b[10], b[11]);
+    Q4K_SKINNY_MMA_8N8K4(accum, a3[0], a3[1], b[12], b[13]);
+    Q4K_SKINNY_MMA_8N8K4(accum, a3[2], a3[3], b[14], b[15]);
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+        const int c = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+        partials[warp][r * 32 + quadpair * 8 + c] = accum[i];
+    }
+    __syncthreads();
+
+    if (warp < m) {
+        float g = 0.0f;
+#pragma unroll
+        for (int kw = 0; kw < 8; ++kw) {
+            g += partials[kw][tid];
+        }
+        const int ih_out = lane >> 3;
+        const int col    = (int) blockIdx.x * 8 + (lane & 7);
+        const float v0   = xn[((int64_t) warp * 4 + ih_out) * n_embd + col] / (1.0f + __expf(-g));
+        const float v1   = __shfl_xor_sync(0xffffffff, v0, 8);
+        const float v2   = __shfl_xor_sync(0xffffffff, v0, 16);
+        const float v3   = __shfl_xor_sync(0xffffffff, v0, 24);
+        if (ih_out == 0) {
+            const float out = (((v0 + v1) + v2) + v3) * scale;
+            const int64_t idx = (int64_t) warp * n_embd + col;
+            dst[idx] = out;
+            if constexpr (WRITE_F16) {
+                dst_f16[idx] = __float2half(out);
+            }
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+    GGML_UNUSED_VARS(codes, lo_in, xn, dst, dst_f16, s_lo1, n_embd, m, scale);
+#endif
+}
+
 // ---- multiple projections of one input in one launch ----
 
 // One segment is a repacked weight (N is a multiple of 32) plus its output tile range.
@@ -1688,6 +1924,16 @@ static void q4k_skinny_mul_mat_launch_t(const uint8_t * codes, const half * inpu
                 }
                 if (n / 64 > 80 && n / 64 < 160) {
                     // ssm_in (n=6144): 192 CTAs @ 3 CTAs/SM -> 1 wave instead of 2 waves!
+                    q4k_skinny_nt_kernel<T, 8, 1, 1, 1, 3><<<n / 32, 32 * 8, 0, stream>>>(codes, input, output, n, k, m);
+                    CUDA_CHECK(cudaGetLastError());
+                    return;
+                }
+                static const bool n12288_1t = [] {
+                    const char * e = getenv("LLAMA_SM70_SKINNY_N12288");
+                    return e && e[0] == '1';
+                }();
+                if (n12288_1t && n / 64 == 192) {
+                    // Qwen4 attn_qkv_gate (n=12288, k=2048): 384 CTAs @ 4 CTAs/SM (96% wave eff vs 192 CTAs 80%)
                     q4k_skinny_nt_kernel<T, 8, 1, 1, 1, 3><<<n / 32, 32 * 8, 0, stream>>>(codes, input, output, n, k, m);
                     CUDA_CHECK(cudaGetLastError());
                     return;
@@ -2670,6 +2916,96 @@ bool ggml_cuda_q4k_skinny_mul_mat_multi(ggml_backend_cuda_context & ctx,
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+bool ggml_cuda_q4k_skinny_hc_up_pre(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * silu_node, const ggml_tensor * mm_node, ggml_tensor * hc_pre_node) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(ctx, silu_node, mm_node, hc_pre_node);
+    return false;
+#else
+    static const bool hc_up_hmma = [] {
+        const char * e = getenv("LLAMA_SM70_HC_UP_HMMA");
+        return e && e[0] == '1';
+    }();
+    if (!hc_up_hmma) {
+        return false;
+    }
+    const ggml_tensor * lo_in = silu_node->src[0];
+    const ggml_tensor * w_up  = mm_node->src[0];
+    const ggml_tensor * xn    = hc_pre_node->src[0];
+    if (!lo_in || !w_up || !xn || !ggml_cuda_q4k_skinny_is_repacked(w_up) || w_up->type != GGML_TYPE_Q6_K) {
+        return false;
+    }
+    if (lo_in->type != GGML_TYPE_F32 || xn->type != GGML_TYPE_F32 || hc_pre_node->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t n_embd   = xn->ne[0];
+    const int64_t hc       = xn->ne[1];
+    const int64_t n_tokens = xn->ne[2];
+    if (hc != 4 || w_up->ne[0] != 256 || w_up->ne[1] != 4 * n_embd || (n_embd & 31) != 0 ||
+        n_tokens < 1 || n_tokens > 8 ||
+        lo_in->ne[0] != 256 || lo_in->ne[1] != n_tokens || lo_in->ne[2] != 1 || lo_in->ne[3] != 1 ||
+        xn->ne[3] != 1 || hc_pre_node->ne[0] != n_embd || hc_pre_node->ne[1] != n_tokens ||
+        hc_pre_node->ne[2] != 1 || hc_pre_node->ne[3] != 1) {
+        return false;
+    }
+    if (lo_in->nb[0] != sizeof(float) || (lo_in->nb[1] % sizeof(float)) != 0 ||
+        !ggml_is_contiguous(xn) || !ggml_is_contiguous(hc_pre_node)) {
+        return false;
+    }
+
+    const float scale = ggml_get_op_params_f32(hc_pre_node, 0);
+    const int64_t s_lo1 = (int64_t) (lo_in->nb[1] / sizeof(float));
+    const int64_t ne = n_embd * n_tokens;
+    const size_t dst_bytes = (size_t) ne * sizeof(float);
+    const bool write_f16 = (ctx.curr_stream_no == 0 && ctx.f16_act_buf != nullptr &&
+                            (size_t) ne * sizeof(half) <= ctx.f16_act_cap);
+    static const bool use_80sm = [] {
+        const char * e = getenv("LLAMA_SM70_SKINNY_80SM");
+        return e && e[0] == '1';
+    }();
+    cudaStream_t stream = ctx.stream();
+
+    if (use_80sm) {
+        const uint32_t grid_x = (uint32_t) (n_embd >> 3);
+        if (write_f16) {
+            q4k_skinny_hc_up_pre_q6k_8col_kernel<true><<<grid_x, 256, 0, stream>>>(
+                (const uint8_t *) w_up->data, (const float *) lo_in->data, (const float *) xn->data,
+                (float *) hc_pre_node->data, (half *) ctx.f16_act_buf,
+                s_lo1, (int) n_embd, (int) n_tokens, scale);
+        } else {
+            q4k_skinny_hc_up_pre_q6k_8col_kernel<false><<<grid_x, 256, 0, stream>>>(
+                (const uint8_t *) w_up->data, (const float *) lo_in->data, (const float *) xn->data,
+                (float *) hc_pre_node->data, nullptr,
+                s_lo1, (int) n_embd, (int) n_tokens, scale);
+        }
+    } else {
+        const uint32_t grid_x = (uint32_t) (n_embd >> 5);
+        if (write_f16) {
+            q4k_skinny_hc_up_pre_q6k_kernel<true><<<grid_x, 256, 0, stream>>>(
+                (const uint8_t *) w_up->data, (const float *) lo_in->data, (const float *) xn->data,
+                (float *) hc_pre_node->data, (half *) ctx.f16_act_buf,
+                s_lo1, (int) n_embd, (int) n_tokens, scale);
+        } else {
+            q4k_skinny_hc_up_pre_q6k_kernel<false><<<grid_x, 256, 0, stream>>>(
+                (const uint8_t *) w_up->data, (const float *) lo_in->data, (const float *) xn->data,
+                (float *) hc_pre_node->data, nullptr,
+                s_lo1, (int) n_embd, (int) n_tokens, scale);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    if (write_f16) {
+        ctx.f16_act_src       = hc_pre_node->data;
+        ctx.f16_act_src_bytes = dst_bytes;
+        ctx.f16_act_ne        = ne;
+        ctx.f16_act_gen++;
+    } else {
+        ctx.f16_act_invalidate_if_overlap(hc_pre_node->data, dst_bytes);
+    }
+    return true;
+#endif
+}
+
 bool ggml_cuda_q4k_skinny_is_repacked(const ggml_tensor * t) {
     return t->extra == (const void *) &q4k_skinny_marker;
 }
@@ -2739,6 +3075,20 @@ bool ggml_cuda_q4k_skinny_can_repack(const ggml_tensor * t) {
     }
     const int64_t k = t->ne[0];
     const int64_t n = t->ne[1];
+    // Keep Qwen4 hc_*_up.weight (Q6_K, K=256) in native layout for scalar fused SILU + Q6_K + HC_PRE
+    // UNLESS LLAMA_SM70_HC_UP_HMMA=1 is set (which runs Volta HMMA.884 fused SILU + Q6_K + HC_PRE).
+    static const bool hc_vec4_on = [] {
+        const char * e = getenv("LLAMA_SM70_HC_VEC4");
+        return e && e[0] == '1';
+    }();
+    static const bool hc_up_hmma = [] {
+        const char * e = getenv("LLAMA_SM70_HC_UP_HMMA");
+        return e && e[0] == '1';
+    }();
+    if (hc_vec4_on && !hc_up_hmma && t->type == GGML_TYPE_Q6_K && k == 256 && strstr(t->name, "hc_") != nullptr &&
+        strstr(t->name, "_up.weight") != nullptr) {
+        return false;
+    }
     // a whole number of 256-value super-blocks (k % 256 == 0) and whole 32-row tiles; k >= 256
     // keeps the split-K, the M=1 specialization and the to_f16 tile loop non-empty. Under
     // tensor split a device can hold an empty K slice, such a weight is never multiplied.

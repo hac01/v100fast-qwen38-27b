@@ -27,10 +27,26 @@ def post(url: str, path: str, body: dict, api_key: str = "", timeout: int = 1800
         return json.loads(r.read())
 
 
-def run_prompt(url: str, api_key: str, label: str, messages: list[dict], max_tokens: int = 256,
+def get_model_id(url: str, api_key: str = "") -> str:
+    headers = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        req = urllib.request.Request(url.rstrip("/") + "/v1/models", headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read())
+            models = data.get("data") or []
+            if models and models[0].get("id"):
+                return models[0]["id"]
+    except Exception:
+        pass
+    return "qwen3.8-27b"
+
+
+def run_prompt(url: str, api_key: str, model: str, label: str, messages: list[dict], max_tokens: int = 256,
                temperature: float = 0.0, tools: list | None = None, cache_prompt: bool = True) -> dict:
     body: dict = {
-        "model": "qwen3.8-27b",
+        "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
@@ -96,6 +112,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8080", help="Server base URL")
     ap.add_argument("--api-key", default="", help="Optional Bearer API key")
+    ap.add_argument("--model", default="", help="Model alias (default: auto-detected from /v1/models)")
     ap.add_argument("--long-ctx", type=int, nargs="*", default=[12000],
                     help="Long-context lengths to benchmark (e.g. --long-ctx 12000 50000 100000)")
     args = ap.parse_args()
@@ -104,25 +121,28 @@ def main() -> None:
     with urllib.request.urlopen(req, timeout=10) as r:
         print("Health:", r.read().decode().strip())
 
+    model = args.model or get_model_id(args.url, args.api_key)
+    print(f"Model:  {model}")
+
     # Warmup (populates CUDA graphs)
-    run_prompt(args.url, args.api_key, "warmup", [{"role": "user", "content": "Say ok."}], max_tokens=16)
+    run_prompt(args.url, args.api_key, model, "warmup", [{"role": "user", "content": "Say ok."}], max_tokens=16)
 
     print("\n=== Short Chat & Code ===")
-    run_prompt(args.url, args.api_key, "chat_explain",
+    run_prompt(args.url, args.api_key, model, "chat_explain",
                [{"role": "user", "content": "Explain speculative decoding and KV cache quantization in 6 concise bullet points."}], 256)
-    run_prompt(args.url, args.api_key, "code_lis",
+    run_prompt(args.url, args.api_key, model, "code_lis",
                [{"role": "user", "content": "Write a clean O(n log n) Python function for longest increasing subsequence with path reconstruction and trace [10,9,2,5,3,7,101,18]."}], 256)
-    run_prompt(args.url, args.api_key, "code_spsc",
+    run_prompt(args.url, args.api_key, model, "code_spsc",
                [{"role": "user", "content": "Write a concise C++20 lock-free SPSC ring buffer using std::atomic with acquire/release memory ordering."}], 256)
 
     for ctx_n in args.long_ctx:
         print(f"\n=== Long Context ({ctx_n // 1000}K tokens, 2 turns) ===")
         blob = make_synthetic_codebase(args.url, args.api_key, ctx_n)
         msgs = [{"role": "user", "content": f"Analyze this code and write a C++ helper computing exact VRAM for 16 attention layers:\n\n{blob}"}]
-        run_prompt(args.url, args.api_key, f"ctx_{ctx_n//1000}k_t1", msgs, 200, cache_prompt=True)
+        run_prompt(args.url, args.api_key, model, f"ctx_{ctx_n//1000}k_t1", msgs, 200, cache_prompt=True)
         msgs.append({"role": "assistant", "content": "Here is the VRAM calculation helper."})
         msgs.append({"role": "user", "content": "Now add a second helper estimating Q8_0 KV cache bytes per token for 4 KV heads of dim 256."})
-        run_prompt(args.url, args.api_key, f"ctx_{ctx_n//1000}k_t2", msgs, 200, cache_prompt=True)
+        run_prompt(args.url, args.api_key, model, f"ctx_{ctx_n//1000}k_t2", msgs, 200, cache_prompt=True)
 
 
 if __name__ == "__main__":

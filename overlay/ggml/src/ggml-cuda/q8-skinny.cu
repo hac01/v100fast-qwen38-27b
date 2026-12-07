@@ -725,6 +725,262 @@ __global__ void q8_skinny_gated_kernel(
 #endif
 }
 
+// ---- CTA-level Split-K for small-N Q8_0 projections (saturates all 80 V100 SMs when N/32 < 80) ----
+
+template <int Splits, int WarpsPerCTA, bool M1Only>
+__global__ void __launch_bounds__(32 * WarpsPerCTA)
+q8_skinny_splitk_kernel(
+    const uint8_t * __restrict__ codes, const half * __restrict__ scales,
+    const half * __restrict__ input, float * __restrict__ ws,
+    int n, int k, int m) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    __shared__ float partials[WarpsPerCTA][M1Only ? 32 : 256];
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int tile = blockIdx.x;
+    const int split = blockIdx.y;
+    const int quadpair = (lane >> 2) & 3;
+    const int row = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int groups_k16 = k >> 4;
+    const int groups_per_warp = groups_k16 / (Splits * WarpsPerCTA);
+    const int group_begin = (split * WarpsPerCTA + warp) * groups_per_warp;
+    const uint4 * code_ptr = reinterpret_cast<const uint4 *>(codes) +
+                             (size_t) tile * groups_k16 * 32 + lane;
+    const half * scale_ptr = scales + tile * 32 + lane;
+
+    float accum[8] = { 0.0f };
+    int loaded_scale_group = -1;
+    half loaded_scale = __float2half(0.0f);
+
+#pragma unroll 4
+    for (int group = group_begin; group < group_begin + groups_per_warp; ++group) {
+        const int scale_group = group >> 1;
+        if (scale_group != loaded_scale_group) {
+            loaded_scale = __ldg(scale_ptr + (size_t) scale_group * n);
+            loaded_scale_group = scale_group;
+        }
+        const uint4 packed = __ldcs(code_ptr + (size_t) group * 32);
+        half2 weights[8];
+        s8x8_to_half2x4(make_uint2(packed.x, packed.y), weights);
+        s8x8_to_half2x4(make_uint2(packed.z, packed.w), weights + 4);
+        const half2 scale2 = __halves2half2(loaded_scale, loaded_scale);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            weights[i] = __hmul2(weights[i], scale2);
+        }
+        const unsigned * b = reinterpret_cast<const unsigned *>(weights);
+
+        uint4 input01 = make_uint4(0, 0, 0, 0);
+        uint4 input23 = make_uint4(0, 0, 0, 0);
+        if (row < m) {
+            const half * input_row = input + (size_t) row * k;
+            input01 = *reinterpret_cast<const uint4 *>(input_row + group * 16);
+            input23 = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 8);
+        }
+        const unsigned * a0 = reinterpret_cast<const unsigned *>(&input01);
+        const unsigned * a1 = reinterpret_cast<const unsigned *>(&input23);
+        Q8_SKINNY_MMA_8N8K4(accum, a0[0], a0[1], b[0], b[1]);
+        Q8_SKINNY_MMA_8N8K4(accum, a0[2], a0[3], b[2], b[3]);
+        Q8_SKINNY_MMA_8N8K4(accum, a1[0], a1[1], b[4], b[5]);
+        Q8_SKINNY_MMA_8N8K4(accum, a1[2], a1[3], b[6], b[7]);
+    }
+
+    if constexpr (M1Only) {
+        if ((lane & 17) == 0) {
+#pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+#pragma unroll
+                for (int offset = 0; offset < 2; ++offset) {
+                    const int i = pair * 4 + offset;
+                    const int output_col = offset | (((lane >> 1) & 1) << 1) | (pair << 2);
+                    partials[warp][quadpair * 8 + output_col] = accum[i];
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int output_row = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+            const int output_col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+            partials[warp][output_row * 32 + quadpair * 8 + output_col] = accum[i];
+        }
+    }
+    __syncthreads();
+
+    float * ws_split = ws + (size_t) split * m * n;
+    constexpr int kOutputElements = M1Only ? 32 : 256;
+    for (int element = threadIdx.x; element < kOutputElements; element += blockDim.x) {
+        float value = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WarpsPerCTA; ++w) {
+            value += partials[w][element];
+        }
+        if constexpr (M1Only) {
+            ws_split[tile * 32 + element] = value;
+        } else {
+            const int output_row = element >> 5;
+            const int output_col = element & 31;
+            if (output_row < m) {
+                ws_split[(size_t) output_row * n + tile * 32 + output_col] = value;
+            }
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+    GGML_UNUSED_VARS(codes, scales, input, ws, n, k, m);
+#endif
+}
+
+template <int Splits>
+__global__ void __launch_bounds__(256)
+q8_skinny_splitk_reduce_kernel(const float * __restrict__ ws, float * __restrict__ dst, int total) {
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= total) { return; }
+    float v = 0.0f;
+#pragma unroll
+    for (int s = 0; s < Splits; ++s) {
+        v += ws[(size_t) s * total + idx];
+    }
+    dst[idx] = v;
+}
+
+template <int Splits, int WarpsPerProj, bool M1Only>
+__global__ void __launch_bounds__(64 * WarpsPerProj)
+q8_skinny_gated_splitk_kernel(
+    const uint8_t * __restrict__ gate_codes, const half * __restrict__ gate_scales,
+    const uint8_t * __restrict__ up_codes, const half * __restrict__ up_scales,
+    const half * __restrict__ input, float * __restrict__ ws,
+    int n, int k, int m) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    __shared__ float partials[2][WarpsPerProj][M1Only ? 32 : 256];
+
+    const int lane = threadIdx.x & 31;
+    const int warp_in_block = threadIdx.x >> 5;
+    const int projection = warp_in_block / WarpsPerProj;
+    const int warp = warp_in_block - projection * WarpsPerProj;
+    const int tile = blockIdx.x;
+    const int split = blockIdx.y;
+    const int quadpair = (lane >> 2) & 3;
+    const int row = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int groups_k16 = k >> 4;
+    const int groups_per_warp = groups_k16 / (Splits * WarpsPerProj);
+    const int group_begin = (split * WarpsPerProj + warp) * groups_per_warp;
+    const uint8_t * codes = projection ? up_codes : gate_codes;
+    const half * scales = projection ? up_scales : gate_scales;
+    const uint4 * code_ptr = reinterpret_cast<const uint4 *>(codes) +
+                             (size_t) tile * groups_k16 * 32 + lane;
+    const half * scale_ptr = scales + tile * 32 + lane;
+
+    float accum[8] = { 0.0f };
+    int loaded_scale_group = -1;
+    half loaded_scale = __float2half(0.0f);
+
+#pragma unroll 4
+    for (int group = group_begin; group < group_begin + groups_per_warp; ++group) {
+        const int scale_group = group >> 1;
+        if (scale_group != loaded_scale_group) {
+            loaded_scale = __ldg(scale_ptr + (size_t) scale_group * n);
+            loaded_scale_group = scale_group;
+        }
+        const uint4 packed = __ldcs(code_ptr + (size_t) group * 32);
+        half2 weights[8];
+        s8x8_to_half2x4(make_uint2(packed.x, packed.y), weights);
+        s8x8_to_half2x4(make_uint2(packed.z, packed.w), weights + 4);
+        const half2 scale2 = __halves2half2(loaded_scale, loaded_scale);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            weights[i] = __hmul2(weights[i], scale2);
+        }
+        const unsigned * b = reinterpret_cast<const unsigned *>(weights);
+
+        uint4 input01 = make_uint4(0, 0, 0, 0);
+        uint4 input23 = make_uint4(0, 0, 0, 0);
+        if (row < m) {
+            const half * input_row = input + (size_t) row * k;
+            input01 = *reinterpret_cast<const uint4 *>(input_row + group * 16);
+            input23 = *reinterpret_cast<const uint4 *>(input_row + group * 16 + 8);
+        }
+        const unsigned * a0 = reinterpret_cast<const unsigned *>(&input01);
+        const unsigned * a1 = reinterpret_cast<const unsigned *>(&input23);
+        Q8_SKINNY_MMA_8N8K4(accum, a0[0], a0[1], b[0], b[1]);
+        Q8_SKINNY_MMA_8N8K4(accum, a0[2], a0[3], b[2], b[3]);
+        Q8_SKINNY_MMA_8N8K4(accum, a1[0], a1[1], b[4], b[5]);
+        Q8_SKINNY_MMA_8N8K4(accum, a1[2], a1[3], b[6], b[7]);
+    }
+
+    if constexpr (M1Only) {
+        if ((lane & 17) == 0) {
+#pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+#pragma unroll
+                for (int offset = 0; offset < 2; ++offset) {
+                    const int i = pair * 4 + offset;
+                    const int output_col = offset | (((lane >> 1) & 1) << 1) | (pair << 2);
+                    partials[projection][warp][quadpair * 8 + output_col] = accum[i];
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int output_row = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+            const int output_col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+            partials[projection][warp][output_row * 32 + quadpair * 8 + output_col] = accum[i];
+        }
+    }
+    __syncthreads();
+
+    const size_t total = (size_t) m * n;
+    float * ws_gate = ws + (size_t) split * total;
+    float * ws_up   = ws + (size_t) (Splits + split) * total;
+    constexpr int kOutputElements = M1Only ? 32 : 256;
+    for (int element = threadIdx.x; element < kOutputElements; element += blockDim.x) {
+        float g = 0.0f;
+        float u = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WarpsPerProj; ++w) {
+            g += partials[0][w][element];
+            u += partials[1][w][element];
+        }
+        if constexpr (M1Only) {
+            ws_gate[tile * 32 + element] = g;
+            ws_up[tile * 32 + element]   = u;
+        } else {
+            const int output_row = element >> 5;
+            const int output_col = element & 31;
+            if (output_row < m) {
+                ws_gate[(size_t) output_row * n + tile * 32 + output_col] = g;
+                ws_up[(size_t) output_row * n + tile * 32 + output_col]   = u;
+            }
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+    GGML_UNUSED_VARS(gate_codes, gate_scales, up_codes, up_scales, input, ws, n, k, m);
+#endif
+}
+
+template <int Splits, bool WRITE_F16>
+__global__ void __launch_bounds__(256)
+q8_skinny_gated_splitk_reduce_kernel(
+    const float * __restrict__ ws, float * __restrict__ dst, half * __restrict__ dst_f16, int total) {
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    if (idx >= total) { return; }
+    float g = 0.0f;
+    float u = 0.0f;
+#pragma unroll
+    for (int s = 0; s < Splits; ++s) {
+        g += ws[(size_t) s * total + idx];
+        u += ws[(size_t) (Splits + s) * total + idx];
+    }
+    const float val = (g / (1.0f + __expf(-g))) * u;
+    dst[idx] = val;
+    if constexpr (WRITE_F16) {
+        dst_f16[idx] = __float2half_rn(val);
+    }
+}
+
 // Static split-K/accumulator-chain/prefetch table from 1Cat's sm_70 measurements
 // (fp8.py:121-129). Shapes outside the table keep the generic rule.
 struct q8_skinny_config {
@@ -1047,7 +1303,11 @@ bool ggml_cuda_q8_skinny_can_repack(const ggml_tensor * t) {
     if (ggml_cuda_skinny_env_disabled()) {
         return false;
     }
-    if (strcmp(t->name, "output.weight") == 0 || strcmp(t->name, "token_embd.weight") == 0) { return false; }
+    static const bool allow_lm_head = [] {
+        const char * e = getenv("LLAMA_SM70_Q8_LM_HEAD");
+        return e && e[0] == '1';
+    }();
+    if ((!allow_lm_head && strcmp(t->name, "output.weight") == 0) || strcmp(t->name, "token_embd.weight") == 0) { return false; }
     if (t->type != GGML_TYPE_Q8_0 || t->view_src != nullptr || t->op != GGML_OP_NONE || t->extra != nullptr) {
         return false;
     }
@@ -1070,7 +1330,12 @@ bool ggml_cuda_q8_skinny_can_repack(const ggml_tensor * t) {
     // group of projections that share the input, the multi-weight kernel below handles them.
     // k >= 32: under tensor split a device can hold an empty K slice (e.g. attn_output on a
     // device that gets no attention heads); such a weight is never multiplied, leave it as is.
-    return k >= 32 && k % 32 == 0 && n % 32 == 0 && n >= 32 && q8_skinny_split_k(k) != 0;
+    static const bool exclude_n64 = [] {
+        const char * e = getenv("LLAMA_SM70_Q8_SMALL_N64");
+        return e && e[0] == '1';
+    }();
+    const int64_t min_n = exclude_n64 ? 128 : 32;
+    return k >= 32 && k % 32 == 0 && n % 32 == 0 && n >= min_n && q8_skinny_split_k(k) != 0;
 #endif
 }
 
@@ -1275,6 +1540,46 @@ bool ggml_cuda_q8_skinny_mul_mat_gated(ggml_backend_cuda_context & ctx, const gg
 
     const uint8_t * gate_data = (const uint8_t *) gate_w->data;
     const uint8_t * up_data   = (const uint8_t *) up_w->data;
+    static const bool splitk_cta = [] {
+        const char * e = getenv("LLAMA_SM70_Q8_SPLITK_CTA");
+        return e && e[0] == '1';
+    }();
+    if (splitk_cta && m <= 8 && n <= 1024 && k >= 1024 && ((k >> 4) % 16) == 0) {
+        constexpr int kSplits = 8;
+        constexpr int kWarpsP = 2;
+        const int total = (int) (m * n);
+        ggml_cuda_pool_alloc<float> ws(ctx.pool(), (size_t) (2 * kSplits) * total);
+        const dim3 grid((uint32_t) (n / 32), kSplits, 1);
+        if (m == 1) {
+            q8_skinny_gated_splitk_kernel<kSplits, kWarpsP, true><<<grid, 64 * kWarpsP, 0, ctx.stream()>>>(
+                gate_data, (const half *) (gate_data + n * k),
+                up_data, (const half *) (up_data + n * k),
+                input_ptr, ws.get(), (int) n, (int) k, (int) m);
+        } else {
+            q8_skinny_gated_splitk_kernel<kSplits, kWarpsP, false><<<grid, 64 * kWarpsP, 0, ctx.stream()>>>(
+                gate_data, (const half *) (gate_data + n * k),
+                up_data, (const half *) (up_data + n * k),
+                input_ptr, ws.get(), (int) n, (int) k, (int) m);
+        }
+        const size_t f16_bytes = (size_t) total * sizeof(half);
+        const size_t half_cap  = ctx.f16_act_cap >> 1;
+        const bool write_f16   = ctx.curr_stream_no == 0 && ctx.f16_act_buf != nullptr && f16_bytes <= half_cap;
+        const uint32_t red_grid = (uint32_t) ((total + 255) / 256);
+        if (write_f16) {
+            half * out_f16 = (half *) ctx.f16_act_buf;
+            q8_skinny_gated_splitk_reduce_kernel<kSplits, true><<<red_grid, 256, 0, ctx.stream()>>>(
+                ws.get(), (float *) dst->data, out_f16, total);
+            ctx.f16_act_src       = dst->data;
+            ctx.f16_act_src_bytes = (size_t) total * sizeof(float);
+            ctx.f16_act_ne        = total;
+            ctx.f16_act_gen++;
+        } else {
+            q8_skinny_gated_splitk_reduce_kernel<kSplits, false><<<red_grid, 256, 0, ctx.stream()>>>(
+                ws.get(), (float *) dst->data, nullptr, total);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     if (m <= 16) {
         q8_skinny_gated_mul_mat_launch(gate_data, (const half *) (gate_data + n * k),
                                        up_data, (const half *) (up_data + n * k),

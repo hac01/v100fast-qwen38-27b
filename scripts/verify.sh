@@ -1,46 +1,145 @@
 #!/usr/bin/env bash
-# Run full Stage 9 CUDA kernel verification suite (test-backend-ops).
+# Run full Volta (sm_70) CUDA kernel verification suite (test-backend-ops).
+# Usage:
+#   scripts/verify.sh                         # qwen38 (14 gates)
+#   scripts/verify.sh --profile qwen4         # qwen4  (19 gates incl. sparse QSA, GDN H=32, HC vec4, MoE HMMA, IM2COL)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-BIN_DIR="${1:-$REPO_DIR/engine/build/bin}"
+
+PROFILE="${V100FAST_PROFILE:-qwen38}"
+BIN_DIR=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --profile) PROFILE="$2"; shift 2 ;;
+    -h|--help)
+      echo "Usage: $0 [--profile qwen38|qwen4] [BIN_DIR]"
+      exit 0 ;;
+    *)
+      if [ -z "$BIN_DIR" ]; then
+        BIN_DIR="$1"; shift
+      else
+        echo "Unknown argument: $1" >&2; exit 1
+      fi ;;
+  esac
+done
+
+if [ -z "$BIN_DIR" ]; then
+  if [ "$PROFILE" = "qwen4" ]; then
+    BIN_DIR="$REPO_DIR/engine-qwen4/build/bin"
+  else
+    BIN_DIR="$REPO_DIR/engine/build/bin"
+  fi
+fi
+
 TBO="$BIN_DIR/test-backend-ops"
+[ -x "$TBO" ] || { echo "Missing $TBO — run scripts/build.sh --profile $PROFILE first." >&2; exit 1; }
 
-[ -x "$TBO" ] || { echo "Missing $TBO — run scripts/build.sh first." >&2; exit 1; }
+if [ "$PROFILE" = "qwen4" ]; then
+  echo "=== 1/19 MUL_MAT (q4_K|q5_K|q6_K|iq4_xs|iq4_nl|f32, Volta skinny + N12288 + dequant-sm70 + mmvf-vec4) ==="
+  LLAMA_SM70_SKINNY_3CTA=1 LLAMA_SM70_SKINNY_GNT_3CTA=1 LLAMA_SM70_SKINNY_WAVEFIX=1 LLAMA_SM70_SKINNY_N12288=1 LLAMA_SM70_DEQUANT_FAST=1 LLAMA_SM70_MMVF_VEC4=1 \
+    "$TBO" test -b CUDA0 -o MUL_MAT -p "type_a=(q4_K|q5_K|q6_K|iq4_xs|iq4_nl|f32)" | tail -n 6
 
-echo "=== 1/12 MUL_MAT (q4_K|q5_K|q6_K|iq4_xs|iq4_nl, Stage 9 3CTA+GNT_3CTA+WAVEFIX+N5120_2CTA) ==="
+  echo "=== 2/19 MUL_MAT (q8_0, q8-small + q8-skinny + LM_HEAD + SMALL_N64 + SPLITK_CTA) ==="
+  LLAMA_SM70_Q8_LM_HEAD=1 LLAMA_SM70_Q8_SMALL_N64=1 LLAMA_SM70_Q8_SPLITK_CTA=1 \
+    "$TBO" test -b CUDA0 -o MUL_MAT -p "type_a=q8_0," | tail -n 6
+
+  echo "=== 3/19 MUL_MAT (bf16 -> Volta FP16 TC + BF16_CACHE + ASYNC_SET) ==="
+  LLAMA_SM70_BF16_CACHE=1 LLAMA_SM70_ASYNC_SET=1 "$TBO" test -b CUDA0 -o MUL_MAT -p "type_a=bf16," | tail -n 6
+
+  echo "=== 4/19 MUL_MAT_ID (MoE routed experts + Volta MOE_DEDUP + MOE_HMMA) ==="
+  LLAMA_SM70_MOE_DEDUP=1 LLAMA_SM70_MOE_HMMA=1 "$TBO" test -b CUDA0 -o MUL_MAT_ID -p "type_a=(iq4_xs|q4_K|q8_0)" | tail -n 6
+
+  echo "=== 5/19 DSV4_HC_PRE (Qwen4 HC vec4 + HC_UP_HMMA + SKINNY_80SM + f16_act_buf) ==="
+  LLAMA_SM70_HC_VEC4=1 LLAMA_SM70_HC_UP_HMMA=1 LLAMA_SM70_SKINNY_80SM=1 LLAMA_SM70_PF_ACT_CACHE=1 "$TBO" test -b CUDA0 -o DSV4_HC_PRE | tail -n 6
+
+  echo "=== 6/19 DSV4_HC_POST (Qwen4 HC vec4) ==="
+  LLAMA_SM70_HC_VEC4=1 "$TBO" test -b CUDA0 -o DSV4_HC_POST | tail -n 6
+
+  echo "=== 7/19 LIGHTNING_INDEXER, TOP_K & TOP_K_MASK (Qwen4 QSA indexer + Volta HMMA + 11/13-bit radix/mask) ==="
+  LLAMA_SM70_INDEXER_HMMA=1 LLAMA_SM70_INDEXER_DECODE_HMMA=1 "$TBO" test -b CUDA0 -o LIGHTNING_INDEXER | tail -n 5
+  LLAMA_SM70_FAST_TOPK_1CTA=1 LLAMA_SM70_FAST_TOPK_DECODE=1 "$TBO" test -b CUDA0 -o TOP_K | tail -n 5
+  "$TBO" test -b CUDA0 -o TOP_K_MASK | tail -n 5
+
+  echo "=== 8/19 FLASH_ATTN_EXT hsk=256 (Volta Sparse QSA HMMA F16+Q8_0 LDG.E.128 + fast compact) ==="
+  LLAMA_SM70_QSA_FA=1 LLAMA_SM70_SPARSE_FA=1 LLAMA_SM70_SPARSE_FA_MIN_KV=4096 LLAMA_SM70_SPARSE_FA_NCOLS1=4 LLAMA_SM70_FA_Q8_NATIVE=1 LLAMA_SM70_FAST_SPARSE_COMPACT=1 LLAMA_SM70_D256=0 \
+    "$TBO" test -b CUDA0 -o FLASH_ATTN_EXT -p "hsk=256" | tail -n 6
+
+  echo "=== 9/19 FLASH_ATTN_EXT hsk=256 (dense causal FA96=1 + CAUSAL=1) ==="
+  LLAMA_SM70_SPARSE_FA=1 LLAMA_SM70_FA96=1 LLAMA_SM70_FA96_LDG=1 TEST_FA_CAUSAL=1 \
+    "$TBO" test -b CUDA0 -o FLASH_ATTN_EXT -p "hsk=256" | tail -n 6
+
+  echo "=== 10/19 GATED_DELTA_NET (Volta chunked H=32, Hk=16) ==="
+  LLAMA_SM70_GDN_CHUNK=1 LLAMA_SM70_GDN_H32=1 "$TBO" test -b CUDA0 -o GATED_DELTA_NET -p "v_repeat=2" | tail -n 6
+
+  echo "=== 11/19 GATED_DELTA_NET (float4 recurrent + replay, CHUNK=0) ==="
+  LLAMA_SM70_GDN_CHUNK=0 "$TBO" test -b CUDA0 -o GATED_DELTA_NET | tail -n 6
+
+  echo "=== 12/19 RMS_NORM (fused ADD+RMS_NORM+MUL) ==="
+  LLAMA_SM70_FUSED_ADD_RMS=1 "$TBO" test -b CUDA0 -o RMS_NORM | tail -n 6
+
+  echo "=== 13/19 ADD ==="
+  "$TBO" test -b CUDA0 -o ADD | tail -n 5
+
+  echo "=== 14/19 GET_ROWS ==="
+  "$TBO" test -b CUDA0 -o GET_ROWS | tail -n 5
+
+  echo "=== 15/19 ARGMAX ==="
+  "$TBO" test -b CUDA0 -o ARGMAX | tail -n 5
+
+  echo "=== 16/19 SET_ROWS & CONCAT ==="
+  "$TBO" test -b CUDA0 -o SET_ROWS | tail -n 5
+  "$TBO" test -b CUDA0 -o CONCAT | tail -n 5
+
+  echo "=== 17/19 SWIGLU (SWIGLU_VEC4 + PF_ACT_CACHE) ==="
+  LLAMA_SM70_SWIGLU_VEC4=1 LLAMA_SM70_PF_ACT_CACHE=1 "$TBO" test -b CUDA0 -o SWIGLU | tail -n 5
+
+  echo "=== 18/19 SSM_CONV (DIRECT_SSM_CONV + DIRECT_SSM_PREFILL) ==="
+  LLAMA_SM70_DIRECT_SSM_CONV=1 LLAMA_SM70_DIRECT_SSM_PREFILL=1 "$TBO" test -b CUDA0 -o SSM_CONV | tail -n 5
+
+  echo "=== 19/19 IM2COL (Volta coalesced 1D/small-ch fast path) ==="
+  LLAMA_SM70_FAST_IM2COL=1 "$TBO" test -b CUDA0 -o IM2COL | tail -n 5
+
+  echo ""
+  echo "ALL QWEN4 VOLTA (sm_70) KERNEL VERIFICATION GATES PASSED!"
+  exit 0
+fi
+
+# Default: qwen38 Stage 9.1 verification suite
+echo "=== 1/14 MUL_MAT (q4_K|q5_K|q6_K|iq4_xs|iq4_nl, Stage 9 3CTA+GNT_3CTA+WAVEFIX+N5120_2CTA) ==="
 LLAMA_SM70_SKINNY_3CTA=1 LLAMA_SM70_SKINNY_GNT_3CTA=1 LLAMA_SM70_SKINNY_WAVEFIX=1 LLAMA_SM70_SKINNY_N5120_2CTA=1 \
   "$TBO" test -b CUDA0 -o MUL_MAT -p "type_a=(q4_K|q5_K|q6_K|iq4_xs|iq4_nl)" | tail -n 6
 
-echo "=== 2/12 MUL_MAT (q8_0, Stage 7E-v2/8E-2 q8-small) ==="
+echo "=== 2/14 MUL_MAT (q8_0, Stage 7E-v2/8E-2 q8-small) ==="
 "$TBO" test -b CUDA0 -o MUL_MAT -p "type_a=q8_0," | tail -n 6
 
-echo "=== 3/12 MUL_MAT (bf16 -> Volta FP16 TC + Stage 9 BF16_CACHE + ASYNC_SET) ==="
+echo "=== 3/14 MUL_MAT (bf16 -> Volta FP16 TC + Stage 9 BF16_CACHE + ASYNC_SET) ==="
 LLAMA_SM70_BF16_CACHE=1 LLAMA_SM70_ASYNC_SET=1 "$TBO" test -b CUDA0 -o MUL_MAT -p "type_a=bf16," | tail -n 6
 
-echo "=== 4/12 RMS_NORM (Stage 8D fused ADD+RMS_NORM+MUL) ==="
+echo "=== 4/14 RMS_NORM (Stage 8D fused ADD+RMS_NORM+MUL) ==="
 "$TBO" test -b CUDA0 -o RMS_NORM | tail -n 6
 
-echo "=== 5/12 ADD (Stage 8D) ==="
+echo "=== 5/14 ADD (Stage 8D) ==="
 "$TBO" test -b CUDA0 -o ADD | tail -n 6
 
-echo "=== 6/12 GET_ROWS ==="
+echo "=== 6/14 GET_ROWS ==="
 "$TBO" test -b CUDA0 -o GET_ROWS | tail -n 6
 
-echo "=== 7/12 FLASH_ATTN_EXT hsk=256 (FA96=1 + FA96_LDG=1, CAUSAL=1) ==="
+echo "=== 7/14 FLASH_ATTN_EXT hsk=256 (FA96=1 + FA96_LDG=1, CAUSAL=1) ==="
 LLAMA_SM70_FA96=1 LLAMA_SM70_FA96_LDG=1 TEST_FA_CAUSAL=1 "$TBO" test -b CUDA0 -o FLASH_ATTN_EXT -p "hsk=256" | tail -n 6
 
-echo "=== 8/12 FLASH_ATTN_EXT hsk=256 (FA96=1 + FA96_LDG=1, CAUSAL=2) ==="
+echo "=== 8/14 FLASH_ATTN_EXT hsk=256 (FA96=1 + FA96_LDG=1, CAUSAL=2) ==="
 LLAMA_SM70_FA96=1 LLAMA_SM70_FA96_LDG=1 TEST_FA_CAUSAL=2 "$TBO" test -b CUDA0 -o FLASH_ATTN_EXT -p "hsk=256" | tail -n 6
 
-echo "=== 9/12 GATED_DELTA_NET (REPLAY=1, CHUNK=0) ==="
+echo "=== 9/14 GATED_DELTA_NET (REPLAY=1, CHUNK=0) ==="
 LLAMA_SM70_GDN_REPLAY=1 LLAMA_SM70_GDN_CHUNK=0 "$TBO" test -b CUDA0 -o GATED_DELTA_NET | tail -n 6
 
-echo "=== 10/12 ARGMAX ==="
+echo "=== 10/14 ARGMAX ==="
 "$TBO" test -b CUDA0 -o ARGMAX | tail -n 5
 
-echo "=== 11/12 SET_ROWS ==="
+echo "=== 11/14 SET_ROWS ==="
 "$TBO" test -b CUDA0 -o SET_ROWS | tail -n 5
 
 echo "=== 12/14 CONCAT ==="

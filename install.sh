@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# One-command setup for Qwen3.8-27B + DSpine on NVIDIA Tesla V100 (Volta sm_70)
+# One-command setup for Qwen3.8-27B (+ DSpine) or Qwen4-35B-A3B (+ MTP) on NVIDIA Tesla V100 (Volta sm_70)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/hac01/v100fast-qwen38-27b/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/hac01/v100fast-qwen38-27b/main/install.sh | bash -s -- --model qwen --start
+#   ./install.sh                                           # default: Qwen3.8-27B + DSpine
+#   ./install.sh --profile qwen4 --start                   # Qwen4-35B-A3B UD-IQ4_XS + MTP
+#   ./install.sh --profile qwen4 --model qwen4-q4kxl       # Qwen4-35B-A3B UD-Q4_K_XL + MTP
 set -euo pipefail
 
 REPO_URL="${V100FAST_REPO_URL:-https://github.com/hac01/v100fast-qwen38-27b.git}"
 REPO_BRANCH="${V100FAST_REPO_BRANCH:-main}"
 INSTALL_DIR="${V100FAST_DIR:-$HOME/v100fast-qwen38-27b}"
-MODEL_CHOICE="${V100FAST_MODEL:-huihui}"       # huihui | qwen | q4km | none
-DRAFTER_CHOICE="${V100FAST_DRAFTER:-dspine}"   # dspine | none
-CTX="${V100FAST_CTX:-229376}"
+PROFILE="${V100FAST_PROFILE:-qwen38}"           # qwen38 | qwen4
+MODEL_CHOICE="${V100FAST_MODEL:-}"              # defaults by profile
+DRAFTER_CHOICE="${V100FAST_DRAFTER:-}"          # defaults by profile
+CTX="${V100FAST_CTX:-}"                         # defaults by profile
 CRAM="${V100FAST_CACHE_RAM:-auto}"
 POWER_LIMIT="${V100FAST_POWER_LIMIT:-220}"
 HOST="${V100FAST_HOST:-127.0.0.1}"
@@ -21,17 +23,25 @@ SKIP_BUILD=0
 
 usage() {
   cat <<'EOF'
-v100fast-qwen38-27b installer — Volta (sm_70) Qwen3.8-27B + DSpine
+v100fast installer — Volta (sm_70) optimized serving for Qwen3.8-27B and Qwen4-35B-A3B
 
 Options:
+  --profile NAME       Model family profile:
+                         qwen38 (default) — Qwen3.8-27B + DSpine (Ajay9o9/llama.cpp + Stage 9.1)
+                         qwen4            — Qwen4-35B-A3B + MTP  (ggml-org/llama.cpp b13023 + v100fast-qwen4)
   --dir DIR            Install directory (default: ~/v100fast-qwen38-27b)
-  --model NAME         Target model: huihui (default, UD-Q4_K_XL, 17.4 GB)
-                                     qwen   (unsloth/Qwen3.8-27B UD-Q4_K_XL, 17.4 GB)
-                                     q4km   (ggml-org/Qwen3.8-27B Q4_K_M, 19.0 GB)
-                                     none   (skip target model download)
-  --drafter NAME       Draft model:  dspine (default, DSpine-b16 Q4_K_M, 1.2 GB)
-                                     none   (skip draft model download)
-  --ctx N              Context size (default: 229376 for V100-32GB)
+  --model NAME         Target model:
+                         [qwen38] huihui      (default, UD-Q4_K_XL, 17.4 GB)
+                                  qwen        (unsloth/Qwen3.8-27B UD-Q4_K_XL, 17.4 GB)
+                                  q4km        (ggml-org/Qwen3.8-27B Q4_K_M, 19.0 GB)
+                         [qwen4]  qwen4-iq4xs (default, unsloth/Qwen4-35B-A3B UD-IQ4_XS, 20.5 GB VRAM + 11.5 GB CPU mmap)
+                                  qwen4-q4kxl (unsloth/Qwen4-35B-A3B UD-Q4_K_XL, 24.7 GB VRAM + 11.5 GB CPU mmap)
+                                  qwen4-q4km  (unsloth/Qwen4-35B-A3B UD-Q4_K_M, 23.7 GB VRAM + 11.5 GB CPU mmap)
+                         [any]    none        (skip target model download)
+  --drafter NAME       Draft model:
+                         [qwen38] dspine (default, DSpine-b16 Q4_K_M, 1.2 GB) | none
+                         [qwen4]  mtp    (default, mtp-Qwen4-35B-A3B Q8_0, 2.0 GB) | none
+  --ctx N              Context size (default: 229376 for qwen38, 131072 for qwen4)
   --cache-ram MB       RAM prompt cache in MiB (default: auto from host RAM)
   --power-limit W      V100 power cap in Watts (default: 220; 0 to skip)
   --host ADDR          Bind address for serve.sh (default: 127.0.0.1)
@@ -45,6 +55,7 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --profile)     PROFILE="$2"; shift 2 ;;
     --dir)         INSTALL_DIR="$2"; shift 2 ;;
     --model)       MODEL_CHOICE="$2"; shift 2 ;;
     --drafter)     DRAFTER_CHOICE="$2"; shift 2 ;;
@@ -65,17 +76,37 @@ log()  { printf "\n\033[1;36m==> %s\033[0m\n" "$*"; }
 warn() { printf "\033[1;33m[warn]\033[0m %s\n" "$*"; }
 die()  { printf "\033[1;31m[error]\033[0m %s\n" "$*" >&2; exit 1; }
 
+# Apply profile defaults
+case "$PROFILE" in
+  qwen38)
+    MODEL_CHOICE="${MODEL_CHOICE:-huihui}"
+    DRAFTER_CHOICE="${DRAFTER_CHOICE:-dspine}"
+    CTX="${CTX:-229376}"
+    DEFAULT_ALIAS="qwen3.8-27b"
+    ENGINE_SUBDIR="engine"
+    ;;
+  qwen4)
+    MODEL_CHOICE="${MODEL_CHOICE:-qwen4-iq4xs}"
+    DRAFTER_CHOICE="${DRAFTER_CHOICE:-mtp}"
+    CTX="${CTX:-131072}"
+    DEFAULT_ALIAS="qwen4-35b-a3b"
+    ENGINE_SUBDIR="engine-qwen4"
+    ;;
+  *)
+    die "Unknown --profile '$PROFILE' (expected: qwen38, qwen4)"
+    ;;
+esac
+
 check_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1. Please install it first."
 }
 
-log "Checking system prerequisites"
+log "Checking system prerequisites (profile: $PROFILE)"
 for c in git cmake curl; do check_cmd "$c"; done
 if ! command -v g++ >/dev/null 2>&1 && ! command -v c++ >/dev/null 2>&1; then
   die "No C++ compiler found (install build-essential / g++)."
 fi
 
-# Ensure CUDA toolkit is on PATH if installed in standard location
 if ! command -v nvcc >/dev/null 2>&1 && [ -x /usr/local/cuda/bin/nvcc ]; then
   export PATH="/usr/local/cuda/bin:$PATH"
 fi
@@ -103,12 +134,23 @@ if [ "$CRAM" = "auto" ]; then
   else
     RAM_MB=16384
   fi
-  if [ "$RAM_MB" -ge 20000 ]; then
-    CRAM=15360
-  elif [ "$RAM_MB" -ge 14000 ]; then
-    CRAM=8192
+  if [ "$PROFILE" = "qwen4" ]; then
+    # Reserve ~12 GB host page cache for mmap'd per_layer_token_embd (11.52 GB)
+    if [ "$RAM_MB" -ge 36000 ]; then
+      CRAM=12288
+    elif [ "$RAM_MB" -ge 20000 ]; then
+      CRAM=4096
+    else
+      CRAM=2048
+    fi
   else
-    CRAM=2048
+    if [ "$RAM_MB" -ge 20000 ]; then
+      CRAM=15360
+    elif [ "$RAM_MB" -ge 14000 ]; then
+      CRAM=8192
+    else
+      CRAM=2048
+    fi
   fi
   echo "Host RAM: ${RAM_MB} MiB -> auto --cache-ram ${CRAM} MiB"
 fi
@@ -140,8 +182,8 @@ mkdir -p "$REPO_DIR/models"
 
 # 1. Build v100fast engine
 if [ "$SKIP_BUILD" -eq 0 ]; then
-  log "Cloning pinned llama.cpp (DSpine base) + applying Stage 9 V100 patches & building for sm_70"
-  bash "$REPO_DIR/scripts/build.sh" "$REPO_DIR/engine"
+  log "Building v100fast engine (profile: $PROFILE) for Volta sm_70"
+  bash "$REPO_DIR/scripts/build.sh" --profile "$PROFILE" "$REPO_DIR/$ENGINE_SUBDIR"
 else
   log "Skipping engine build (--skip-build)"
 fi
@@ -156,6 +198,16 @@ download_file() {
     echo "Downloading: $url -> $dest"
   fi
   curl -fSL -C - --retry 5 --retry-delay 3 -o "$dest" "$url"
+}
+
+download_qwen4_split() {
+  local subdir="$1"
+  local prefix="$2"
+  local base="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/${subdir}"
+  mkdir -p "$REPO_DIR/models/${subdir}"
+  download_file "${base}/${prefix}-00001-of-00002.gguf" "$REPO_DIR/models/${subdir}/${prefix}-00001-of-00002.gguf"
+  download_file "${base}/${prefix}-00002-of-00002.gguf" "$REPO_DIR/models/${subdir}/${prefix}-00002-of-00002.gguf"
+  TARGET_FILE="${subdir}/${prefix}-00001-of-00002.gguf"
 }
 
 TARGET_FILE=""
@@ -178,11 +230,23 @@ case "$MODEL_CHOICE" in
     log "Downloading target model: $TARGET_FILE (~19.0 GB)"
     download_file "$TARGET_URL" "$REPO_DIR/models/$TARGET_FILE"
     ;;
+  qwen4-iq4xs)
+    log "Downloading Qwen4-35B-A3B UD-IQ4_XS (2-part split: 20.52 GB GPU + 11.52 GB CPU engram)"
+    download_qwen4_split "UD-IQ4_XS" "Qwen4-35B-A3B-UD-IQ4_XS"
+    ;;
+  qwen4-q4kxl)
+    log "Downloading Qwen4-35B-A3B UD-Q4_K_XL (2-part split: 24.72 GB GPU + 11.52 GB CPU engram)"
+    download_qwen4_split "UD-Q4_K_XL" "Qwen4-35B-A3B-UD-Q4_K_XL"
+    ;;
+  qwen4-q4km)
+    log "Downloading Qwen4-35B-A3B UD-Q4_K_M (2-part split: 23.66 GB GPU + 11.52 GB CPU engram)"
+    download_qwen4_split "UD-Q4_K_M" "Qwen4-35B-A3B-UD-Q4_K_M"
+    ;;
   none)
     log "Skipping target model download (--model none)"
     ;;
   *)
-    die "Unknown --model '$MODEL_CHOICE' (expected: huihui, qwen, q4km, none)"
+    die "Unknown --model '$MODEL_CHOICE'"
     ;;
 esac
 
@@ -194,18 +258,34 @@ case "$DRAFTER_CHOICE" in
     log "Downloading DSpine drafter: $DRAFT_FILE (~1.2 GB)"
     download_file "$DRAFT_URL" "$REPO_DIR/models/$DRAFT_FILE"
     ;;
+  mtp)
+    DRAFT_FILE="mtp-Qwen4-35B-A3B-Q8_0.gguf"
+    DRAFT_URL="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/${DRAFT_FILE}"
+    log "Downloading Qwen4 MTP head: $DRAFT_FILE (~2.01 GB)"
+    download_file "$DRAFT_URL" "$REPO_DIR/models/$DRAFT_FILE"
+    ;;
   none)
     log "Skipping drafter download (--drafter none)"
     ;;
   *)
-    die "Unknown --drafter '$DRAFTER_CHOICE' (expected: dspine, none)"
+    die "Unknown --drafter '$DRAFTER_CHOICE' (expected: dspine, mtp, none)"
     ;;
 esac
 
 # 3. Write convenience config file for serve.sh
+if [ "$PROFILE" = "qwen4" ]; then
+  DEFAULT_MODEL_FILE="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+  DEFAULT_DRAFT_FILE="mtp-Qwen4-35B-A3B-Q8_0.gguf"
+else
+  DEFAULT_MODEL_FILE="Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf"
+  DEFAULT_DRAFT_FILE="Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf"
+fi
+
 cat > "$REPO_DIR/.v100fast.env" <<EOF
-MODEL_FILE="${TARGET_FILE:-Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf}"
-DRAFT_FILE="${DRAFT_FILE:-Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf}"
+PROFILE="${PROFILE}"
+MODEL_FILE="${TARGET_FILE:-$DEFAULT_MODEL_FILE}"
+DRAFT_FILE="${DRAFT_FILE:-$DEFAULT_DRAFT_FILE}"
+ALIAS="${DEFAULT_ALIAS}"
 CTX="${CTX}"
 CRAM="${CRAM}"
 PL="${POWER_LIMIT}"
@@ -215,25 +295,25 @@ EOF
 
 # 4. Optional verification
 if [ "$RUN_VERIFY" -eq 1 ]; then
-  log "Running CUDA test-backend-ops verification suite"
-  bash "$REPO_DIR/scripts/verify.sh" "$REPO_DIR/engine/build/bin"
+  log "Running CUDA test-backend-ops verification suite (profile: $PROFILE)"
+  bash "$REPO_DIR/scripts/verify.sh" --profile "$PROFILE" "$REPO_DIR/$ENGINE_SUBDIR/build/bin"
 fi
 
 # 5. Optional start
 if [ "$RUN_START" -eq 1 ]; then
-  log "Starting v100fast server on http://${HOST}:${PORT}"
-  bash "$REPO_DIR/scripts/serve.sh" --background
+  log "Starting v100fast server ($PROFILE) on http://${HOST}:${PORT}"
+  bash "$REPO_DIR/scripts/serve.sh" --profile "$PROFILE" --background
 fi
 
 log "Setup complete!"
 cat <<EOF
 Next steps:
-  Start server:   $REPO_DIR/scripts/serve.sh
-  Background:     $REPO_DIR/scripts/serve.sh --background
-  Verify kernels: $REPO_DIR/scripts/verify.sh
+  Start server:   $REPO_DIR/scripts/serve.sh --profile ${PROFILE}
+  Background:     $REPO_DIR/scripts/serve.sh --profile ${PROFILE} --background
+  Verify kernels: $REPO_DIR/scripts/verify.sh --profile ${PROFILE}
   Benchmark:      python3 $REPO_DIR/scripts/bench.py --url http://${HOST}:${PORT}
 
 OpenAI-compatible endpoint:
   Base URL: http://${HOST}:${PORT}/v1
-  Model:    qwen3.8-27b
+  Model:    ${DEFAULT_ALIAS}
 EOF
