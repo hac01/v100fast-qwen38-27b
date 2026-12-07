@@ -34,7 +34,7 @@ Measured apples-to-apples with `unsloth/Qwen4-35B-A3B-UD-IQ4_XS` + `mtp-Qwen4-35
 
 ### Qwen4-35B-A3B Ultra-Long-Context (`448K` `q8_0` KV + MTP, `12K → 400K`)
 
-Launch with `./scripts/serve.sh --profile qwen4 -c 458752 --kv-type q8_0 --background` (automatically trims MTP draft micro-batch to `--draft-ub 128`, keeping full `-ub 2048` in `32.1 / 32.5 GiB` VRAM):
+Launch with `./scripts/serve.sh --profile qwen4 --ctx 458752 --kv-type q8_0 --background` (automatically trims MTP draft micro-batch to `--draft-ub 128`, keeping full `-ub 2048` in `32.1 / 32.5 GiB` VRAM):
 
 | Context Length | 448K Baseline (`q8_0` KV) | **Optimized (`v100fast-qwen4`, Wave 7F)** | Speedup vs 448K Base | Decode Retention (vs Short) |
 |---|---:|---:|---:|---:|
