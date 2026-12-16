@@ -135,6 +135,21 @@ def main() -> None:
     run_prompt(args.url, args.api_key, model, "code_spsc",
                [{"role": "user", "content": "Write a concise C++20 lock-free SPSC ring buffer using std::atomic with acquire/release memory ordering."}], 256)
 
+    # Copy-heavy edit: the answer repeats most of the prompt, which is where prompt-lookup drafting
+    # (serve.sh --lookup) pays off. Compare tg and acc with and without --lookup; sha must match.
+    src = "\n".join(
+        f"def stage_{i}(x, scale={i + 1}):\n"
+        f"    \"\"\"Stage {i} of the pipeline: scales, clamps and logs the value.\"\"\"\n"
+        f"    y = x * scale\n"
+        f"    if y > {100 * (i + 1)}:\n"
+        f"        y = {100 * (i + 1)}\n"
+        f"    log.debug('stage_{i} %s -> %s', x, y)\n"
+        f"    return y\n"
+        for i in range(24))
+    run_prompt(args.url, args.api_key, model, "code_edit",
+               [{"role": "user", "content": "Return this whole file unchanged except: rename stage_7 to normalize_input "
+                 "everywhere. Output only the code.\n\n" + src}], 1200)
+
     for ctx_n in args.long_ctx:
         print(f"\n=== Long Context ({ctx_n // 1000}K tokens, 2 turns) ===")
         blob = make_synthetic_codebase(args.url, args.api_key, ctx_n)

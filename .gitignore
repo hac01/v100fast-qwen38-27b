@@ -33,3 +33,7 @@ __pycache__/
 .idea/
 *.swp
 *.swo
+
+# v100fast panel (saved configs and runtime state)
+panel/configs.json
+panel/.server-state.json

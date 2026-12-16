@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>v100fast panel</title>
+<style>
+/* VOICE  work: an operator's console for one GPU box, quiet and exact
+   IDEA   the front panel of a lab instrument: one readout strip, live traces, a switch to load a model
+   PICTURE live decode / prefill traces and GPU traces, drawn large in the right column
+   COLOUR white ground, ink #0b0b10, signal green #00a862 for throughput, blue #0a5cff for GPU, amber #d97706 for power/heat; night #07130d
+   TYPE   system UI sans for everything, monospaced digits; mono only for paths and logs
+   LAYOUT readout strip across the top; models + configs left (380px), traces right; system + log below; one column on phones */
+:root{color-scheme:light dark;
+  --bg:light-dark(#ffffff,#07130d);--ink:light-dark(#0b0b10,#e6f2ea);--mute:light-dark(#5b6661,#8fa398);
+  --rule:light-dark(#e2e8e4,#1b3226);--soft:light-dark(#f3f8f5,#0c1d15);--field:light-dark(#ffffff,#0a1a12);
+  --green:light-dark(#00a862,#2ee59d);--blue:light-dark(#0a5cff,#6b9dff);--amber:light-dark(#d97706,#f5b041);--red:light-dark(#d1263b,#ff6b7d);
+  --onGreen:light-dark(#ffffff,#03130b)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums;overflow-x:clip}
+h1,h2,h3{margin:0;letter-spacing:-.01em;line-height:1.15}
+h2{font-size:17px;font-weight:650}
+code,.mono{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+button,select,input,textarea{font:inherit;color:inherit}
+.top{display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px;padding:12px max(3vw,16px);border-bottom:1px solid var(--rule)}
+.brand{font-weight:750;font-size:18px;display:flex;align-items:center;gap:8px}
+.brand i{width:13px;height:13px;border-radius:3px;background:var(--green)}
+.brand span{font-weight:450;color:var(--mute)}
+.pill{display:inline-flex;align-items:center;gap:7px;padding:4px 11px;border-radius:999px;font-weight:600;font-size:14px;background:var(--soft);border:1px solid var(--rule);white-space:nowrap}
+.pill b{width:9px;height:9px;border-radius:50%;background:var(--mute)}
+.pill.ready b{background:var(--green)}.pill.loading b,.pill.stopping b{background:var(--amber);animation:pulse 1s infinite}
+.pill.error b{background:var(--red)}.pill.external b{background:var(--blue)}
+@keyframes pulse{50%{opacity:.3}}
+.ep{display:flex;align-items:center;gap:8px;margin-left:auto;color:var(--mute);font-size:14px}
+.ep code{color:var(--ink)}
+.btn{min-height:40px;padding:0 16px;border-radius:9px;border:1px solid var(--rule);background:var(--bg);font-weight:600;cursor:pointer;white-space:nowrap}
+.btn:hover{background:var(--soft)}
+.btn.go{background:var(--green);border-color:var(--green);color:var(--onGreen)}
+.btn.go:hover{filter:brightness(1.07)}
+.btn.stop{border-color:var(--red);color:var(--red)}
+.btn.sm{min-height:32px;padding:0 10px;font-size:13px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+:focus-visible{outline:3px solid var(--green);outline-offset:2px}
+.strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(10.5em,1fr));border-bottom:1px solid var(--rule)}
+.strip div{padding:14px max(1.4vw,14px);border-right:1px solid var(--rule)}
+.strip div:last-child{border-right:0}
+.strip small{display:block;color:var(--mute);font-size:13px}
+.strip strong{display:block;font-size:clamp(24px,2.6vw,34px);font-weight:700;letter-spacing:-.02em;line-height:1.15;white-space:nowrap}
+.strip strong u{text-decoration:none;font-size:.5em;font-weight:500;color:var(--mute);margin-left:3px}
+.strip .sub{font-size:13px;color:var(--mute);white-space:nowrap}
+.strip .g strong{color:var(--green)}
+.main{display:grid;grid-template-columns:380px minmax(0,1fr);gap:0}
+.side{border-right:1px solid var(--rule);padding:18px max(1.4vw,16px)}
+.area{padding:18px max(2vw,16px);display:grid;gap:18px;align-content:start}
+.sec{display:grid;gap:10px}
+.sec+.sec{margin-top:22px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.cur{border:1px solid var(--rule);border-radius:12px;padding:14px;background:var(--soft)}
+.cur h3{font-size:16px}
+.cur .meta{color:var(--mute);font-size:13.5px;margin:4px 0 12px}
+.err{color:var(--red);font-size:13.5px;margin-top:8px}
+.cfgs{display:grid;gap:8px}
+.cfg{display:grid;grid-template-columns:20px minmax(0,1fr);gap:4px 10px;padding:11px 12px;border:1px solid var(--rule);border-radius:10px;cursor:pointer;background:var(--bg)}
+.cfg:hover{border-color:color-mix(in srgb,var(--green) 50%,var(--rule))}
+.cfg input{margin:3px 0 0;accent-color:var(--green);width:16px;height:16px}
+.cfg b{font-weight:600}
+.cfg p{grid-column:2;margin:0;color:var(--mute);font-size:13px}
+.chips{grid-column:2;display:flex;flex-wrap:wrap;gap:5px}
+.chips span{font-size:12px;padding:1px 7px;border-radius:5px;background:var(--soft);border:1px solid var(--rule);color:var(--mute);white-space:nowrap}
+.cfg.on{border-color:var(--green);box-shadow:inset 0 0 0 1px var(--green)}
+.cfg.live b::after{content:"loaded";margin-left:8px;font-size:11.5px;font-weight:700;color:var(--onGreen);background:var(--green);padding:1px 6px;border-radius:4px;vertical-align:1px}
+details.ed{border:1px solid var(--rule);border-radius:12px}
+details.ed summary{cursor:pointer;padding:12px 14px;font-weight:600;list-style:none;display:flex;justify-content:space-between}
+details.ed summary::after{content:"+";color:var(--mute);font-weight:400;font-size:18px;line-height:1}
+details.ed[open] summary::after{content:"−"}
+.form{display:grid;grid-template-columns:1fr 1fr;gap:10px 12px;padding:0 14px 14px}
+.form label{display:grid;gap:3px;font-size:13px;color:var(--mute)}
+.form .w{grid-column:1/-1}
+.form input,.form select,.form textarea{min-height:38px;padding:6px 9px;border-radius:8px;border:1px solid var(--rule);background:var(--field);font-size:15px;color:var(--ink);width:100%}
+.form textarea{font:13px/1.45 ui-monospace,Menlo,monospace;min-height:74px;resize:vertical}
+.form .chk{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:14px}
+.form .chk input{width:18px;min-height:18px;accent-color:var(--green)}
+.panel{border:1px solid var(--rule);border-radius:12px;padding:14px 16px}
+.ph{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:6px 14px;margin-bottom:6px}
+.key{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:13px;color:var(--mute)}
+.key i{display:inline-block;width:14px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px}
+.fig{position:relative;height:190px}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+.fig svg text{font-size:12px;fill:var(--mute);paint-order:stroke;stroke:var(--bg);stroke-width:4px}
+.duo{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{padding:7px 8px;border-bottom:1px solid var(--rule);text-align:right;white-space:nowrap}
+th{font-weight:600;color:var(--mute);font-size:13px}
+th:first-child,td:first-child{text-align:left}
+.empty{color:var(--mute);font-size:14px;padding:10px 0}
+.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:5px 14px;font-size:14px}
+.kv dt{color:var(--mute)}
+.kv dd{margin:0;text-align:right}
+.bar{height:8px;border-radius:4px;background:var(--soft);border:1px solid var(--rule);overflow:hidden;margin:4px 0 10px}
+.bar i{display:block;height:100%;background:var(--blue)}
+.test{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.test select{min-height:40px;border-radius:8px;border:1px solid var(--rule);background:var(--field);padding:0 8px;font-size:15px}
+.res{display:grid;grid-template-columns:repeat(auto-fit,minmax(6.5em,1fr));gap:8px;margin-top:12px}
+.res div{background:var(--soft);border-radius:9px;padding:9px 11px}
+.res small{display:block;color:var(--mute);font-size:12.5px}
+.res b{font-size:20px;white-space:nowrap}
+.res b u{text-decoration:none;font-size:13px;font-weight:500;color:var(--mute);margin-left:3px}
+.res em{display:block;font-style:normal;font-size:12.5px;font-weight:400;color:var(--mute);white-space:normal}
+.sub2{font-weight:600;color:var(--ink);font-size:14px;margin-top:4px}
+.plan{margin:0;background:var(--soft);border:1px solid var(--rule);border-radius:8px;padding:10px;font:12px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;max-height:320px;overflow:auto}
+.gt{width:100%}
+.gt td,.gt th{padding:6px 6px}
+.log{background:#0b1510;color:#cfe8da;border-radius:10px;padding:10px 12px;height:260px;overflow:auto;margin:0;font:12.5px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:10px;font-size:14px;max-width:min(560px,92vw);display:none;z-index:9}
+dialog{border:1px solid var(--rule);border-radius:12px;background:var(--bg);color:var(--ink);padding:20px;max-width:360px}
+dialog::backdrop{background:#0008}
+@media(max-width:980px){.main{grid-template-columns:1fr}.side{border-right:0;border-bottom:1px solid var(--rule)}}
+@media(max-width:640px){.duo{grid-template-columns:1fr}.ep{margin-left:0;width:100%}.strip div{border-right:0;border-bottom:1px solid var(--rule)}.form{grid-template-columns:1fr}.fig{height:160px}}
+@media(prefers-reduced-motion:reduce){.pill b{animation:none!important}}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><i></i>v100fast <span>panel</span></div>
+  <span class="pill" id="pill"><b></b><span>Connecting…</span></span>
+  <div class="ep">API <code id="ep">—</code><button class="btn sm" id="copyEp" type="button">Copy</button></div>
+</header>
+
+<section class="strip" aria-label="Live readouts">
+  <div class="g"><small>Decode</small><strong id="rDec">—<u>tok/s</u></strong><span class="sub" id="rDecS">waiting for a request</span></div>
+  <div class="g"><small>Prefill</small><strong id="rPre">—<u>tok/s</u></strong><span class="sub" id="rPreS">last completed prompt</span></div>
+  <div><small>VRAM</small><strong id="rVram">—</strong><span class="sub" id="rVramS"></span></div>
+  <div><small>GPU busy</small><strong id="rGpu">—</strong><span class="sub" id="rGpuS"></span></div>
+  <div><small>Power</small><strong id="rPow">—</strong><span class="sub" id="rPowS"></span></div>
+  <div><small>GPU temp</small><strong id="rTemp">—</strong><span class="sub" id="rTempS"></span></div>
+</section>
+
+<div class="main">
+<aside class="side">
+  <div class="sec">
+    <h2>Model</h2>
+    <div class="cur" id="cur"></div>
+  </div>
+  <div class="sec">
+    <div class="row" style="justify-content:space-between"><h2>Configs</h2><button class="btn sm" id="newCfg" type="button">New config</button></div>
+    <div class="cfgs" id="cfgs" role="radiogroup" aria-label="Launch configs"></div>
+  </div>
+  <div class="sec">
+    <details class="ed" id="ed">
+      <summary id="edTitle">Edit config</summary>
+      <form class="form" id="form" autocomplete="off">
+        <label class="w">Name<input id="f_name" required maxlength="80"></label>
+        <label>Profile<select id="f_profile"><option value="qwen4">qwen4</option><option value="qwen38">qwen38</option><option value="flashnext">flashnext</option></select></label>
+        <label>KV cache<select id="f_kv_type"><option value="">profile default</option><option>f16</option><option>q8_0</option><option>q4_0</option></select></label>
+        <label class="w">Model file<select id="f_model_path"></select></label>
+        <label class="w">Drafter<select id="f_draft_path"></select></label>
+        <label>Context<input id="f_ctx" type="number" min="512" step="1024" list="ctxs" placeholder="profile default"></label>
+        <label>Micro-batch (-ub)<input id="f_ub" type="number" min="32" step="32" placeholder="2048"></label>
+        <label>Draft tokens<input id="f_n_max" type="number" min="0" max="32" placeholder="profile default"></label>
+        <label>Draft micro-batch<input id="f_draft_ub" type="number" min="0" placeholder="auto"></label>
+        <label>Cache RAM (MB)<input id="f_cache_ram" type="number" min="0" placeholder="profile default"></label>
+        <label>Power limit (W)<input id="f_power_limit" type="number" min="0" max="400" placeholder="220"></label>
+        <label>Port<input id="f_port" type="number" min="1024" max="65535" placeholder="8080"></label>
+        <label>Bind address<input id="f_host" placeholder="127.0.0.1"></label>
+        <label>CPU threads<input id="f_threads" type="number" min="1" placeholder="4"></label>
+        <label>Alias<input id="f_alias" placeholder="profile default"></label>
+        <label class="w">API key file<input id="f_api_key_file" placeholder="none"></label>
+        <div class="w sub2">Several cards</div>
+        <label>GPUs, biggest last<input id="f_gpus" placeholder="all" inputmode="numeric"></label>
+        <label>Split<select id="f_split_mode"><option value="">one card / default</option><option value="layer">layer</option><option value="tensor">tensor (experimental)</option></select></label>
+        <label>Layers per card<input id="f_tensor_split" placeholder="auto"></label>
+        <label>Drafter card<input id="f_draft_device" placeholder="CUDA3"></label>
+        <div class="row w"><button class="btn" id="planBtn" type="button">Plan for this box</button><span class="key" id="planMsg"></span></div>
+        <pre class="plan w" id="planOut" hidden></pre>
+        <label class="chk w"><input type="checkbox" id="f_stock">Use the stock (unpatched) engine build</label>
+        <label class="w">Kernel toggles, one per line<textarea id="f_env" placeholder="LLAMA_SM70_QSA_FA=0"></textarea></label>
+        <label class="w">Note<input id="f_note" maxlength="240"></label>
+        <div class="row w"><button class="btn go" id="loadForm" type="button">Load with these settings</button><button class="btn" id="saveCfg" type="submit">Save config</button><button class="btn stop" id="delCfg" type="button">Delete</button></div>
+      </form>
+      <datalist id="ctxs"><option value="32768"><option value="65536"><option value="131072"><option value="229376"><option value="262144"><option value="458752"></datalist>
+    </details>
+  </div>
+</aside>
+
+<main class="area">
+  <div class="duo">
+    <div class="panel"><div class="ph"><h2>Decode</h2><div class="key"><span><i style="background:var(--green)"></i>tok/s while generating</span></div></div><div class="fig"><svg id="cDec" role="img" aria-label="Decode tokens per second over the last five minutes"></svg></div></div>
+    <div class="panel"><div class="ph"><h2>Prefill</h2><div class="key"><span><i style="background:var(--green)"></i>tok/s per finished prompt</span></div></div><div class="fig"><svg id="cPre" role="img" aria-label="Prefill tokens per second over the last five minutes"></svg></div></div>
+    <div class="panel"><div class="ph"><h2>GPU busy</h2><div class="key" id="gpuKey"><span><i style="background:var(--blue)"></i>busy %</span></div></div><div class="fig"><svg id="cGpu" role="img" aria-label="GPU busy and VRAM percent over the last five minutes"></svg></div></div>
+    <div class="panel"><div class="ph"><h2>Power and heat</h2><div class="key"><span><i style="background:var(--amber)"></i>watts, all cards</span><span><i style="background:var(--red)"></i>°C, hottest</span></div></div><div class="fig"><svg id="cPow" role="img" aria-label="GPU power draw and temperature over the last five minutes"></svg></div></div>
+  </div>
+
+  <div class="duo">
+    <div class="panel">
+      <div class="ph"><h2>Speed test</h2><span class="key">Sends one prompt with caching off, temperature 0</span></div>
+      <div class="test">
+        <label class="key" for="tP">Prompt</label>
+        <select id="tP"><option value="512">512 tokens</option><option value="4096" selected>4K tokens</option><option value="16384">16K tokens</option><option value="65536">64K tokens</option><option value="100000">100K tokens</option></select>
+        <label class="key" for="tN">Generate</label>
+        <select id="tN"><option>128</option><option selected>256</option><option>512</option></select>
+        <button class="btn go" id="runTest" type="button">Run</button>
+      </div>
+      <div class="res" id="tRes"><div><small>Prefill</small><b>—</b></div><div><small>Decode</small><b>—</b></div><div><small>Draft accepted</small><b>—</b></div><div><small>Wall time</small><b>—</b></div></div>
+    </div>
+    <div class="panel">
+      <div class="ph"><h2>Recent requests</h2><span class="key">from llama-server /metrics</span></div>
+      <div class="scroll"><table><thead><tr><th>When</th><th>Prompt</th><th>Prefill</th><th>Generated</th><th>Decode</th></tr></thead><tbody id="reqs"></tbody></table></div>
+    </div>
+  </div>
+
+  <div class="duo">
+    <div class="panel"><div class="ph"><h2>System</h2><span class="key" id="gpuName"></span></div><div id="sys"></div></div>
+    <div class="panel"><div class="ph"><h2>Server log</h2><label class="key"><input type="checkbox" id="follow" checked> follow</label></div><pre class="log" id="log">No log yet.</pre></div>
+  </div>
+</main>
+</div>
+
+<div class="toast" id="toast" role="status"></div>
+<dialog id="tokDlg"><form method="dialog"><h2 style="margin-bottom:8px">Panel token</h2><p class="key" style="margin:0 0 12px">This panel was started with --token. Enter it to continue.</p><input id="tokIn" class="mono" style="width:100%;min-height:40px;border-radius:8px;border:1px solid var(--rule);padding:6px 9px;background:var(--field)"><div class="row" style="margin-top:12px"><button class="btn go">Continue</button></div></form></dialog>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = (v, d=0) => v == null || isNaN(v) ? '—' : Number(v).toLocaleString('en-US', {minimumFractionDigits:d, maximumFractionDigits:d});
+const SPAN = 300;
+let token = ''; try { token = localStorage.getItem('v100fast-panel-token') || ''; } catch (e) {}
+let state = {}, stats = {}, hist = [], cfgs = [], models = [], sel = null, lastT = 0, busy = false, editing = null;
+
+const toast = (msg, ms=3200) => { const t = $('toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', ms); };
+async function api(path, body) {
+  const r = await fetch(path, {method: body ? 'POST' : 'GET', headers: {'Content-Type':'application/json', 'X-Panel-Token': token}, body: body ? JSON.stringify(body) : undefined});
+  if (r.status === 401) { askToken(); throw new Error('token required'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+function askToken() { const d = $('tokDlg'); if (d.open) return; d.showModal(); d.onclose = () => { token = $('tokIn').value.trim(); try { localStorage.setItem('v100fast-panel-token', token); } catch (e) {} boot(); }; }
+
+// ---------- charts
+function chart(svg, series, {max, unit = '', fixed = false, dots = false}) {
+  const W = svg.clientWidth, H = svg.clientHeight; if (!W || !H) return;
+  const L = 46, R = 58, T = 10, B = 22, now = Date.now() / 1000;
+  let top = max;
+  if (!fixed) { const vals = series.flatMap(s => s.pts.map(p => p[1])).filter(v => v != null); top = Math.max(max, ...vals) * 1.15; }
+  const step = [1,2,5,10,20,25,50,100,200,250,500,1000,2000,2500,5000].find(s => top / s <= 4) || 10000;
+  top = Math.ceil(top / step) * step;
+  const x = t => L + (W - L - R) * (1 - (now - t) / SPAN), y = v => T + (H - T - B) * (1 - v / top);
+  let s = '';
+  for (let v = 0; v <= top; v += step) s += `<line x1="${L}" x2="${W-R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--rule)"/><text x="${L-6}" y="${y(v)+4}" text-anchor="end">${fmt(v)}</text>`;
+  const ticks = W < 420 ? [300, 0] : [300, 240, 180, 120, 60, 0];
+  ticks.forEach(a => s += `<text x="${x(now-a)}" y="${H-5}" text-anchor="middle">${a ? '−' + (a/60) + 'm' : 'now'}</text>`);
+  const used = [];
+  series.forEach(se => {
+    const pts = se.pts.filter(p => now - p[0] <= SPAN);
+    if (dots || se.dots) { pts.forEach(p => { if (p[1] != null) s += `<line x1="${x(p[0])}" x2="${x(p[0])}" y1="${y(0)}" y2="${y(p[1])}" stroke="${se.c}" stroke-opacity=".35" stroke-width="2"/><circle cx="${x(p[0])}" cy="${y(p[1])}" r="4.5" fill="${se.c}"/>`; }); }
+    else {
+      let d = '', pen = false;
+      pts.forEach(p => { if (p[1] == null) { pen = false; return; } d += (pen ? 'L' : 'M') + x(p[0]).toFixed(1) + ',' + y(Math.min(p[1], top)).toFixed(1); pen = true; });
+      if (se.fill && d) s += `<path d="${d}" fill="none" stroke="${se.c}" stroke-opacity=".12" stroke-width="10" stroke-linejoin="round"/>`;
+      if (se.fill) pts.forEach(p => { if (p[1] != null) s += `<circle cx="${x(p[0]).toFixed(1)}" cy="${y(Math.min(p[1], top)).toFixed(1)}" r="2.2" fill="${se.c}"/>`; });
+      s += `<path d="${d}" fill="none" stroke="${se.c}" stroke-width="${se.w || 2.2}" stroke-opacity="${se.o || 1}" stroke-linejoin="round" stroke-linecap="round"/>`;
+    }
+    const last = [...pts].reverse().find(p => p[1] != null);
+    let ly = last ? y(Math.min(last[1], top)) + 4 : 0;
+    while (used.some(u => Math.abs(u - ly) < 14)) ly += 14;
+    if (last) used.push(ly);
+    if (last && se.label !== false) s += `<text x="${W-R+6}" y="${ly}" style="fill:${se.c};font-weight:650">${fmt(last[1], se.d || 0)}${se.u || unit}</text>`;
+  });
+  if (!series.some(se => se.pts.some(p => p[1] != null && now - p[0] <= SPAN))) s += `<text x="${(L + W - R) / 2}" y="${(T + H - B) / 2}" text-anchor="middle" style="font-size:13px">${esc(series[0].empty || 'No data yet')}</text>`;
+  svg.innerHTML = s;
+}
+function drawCharts() {
+  const g = (stats.gpus || [])[0] || {};
+  const tot = g.memory_total || 32768;
+  chart($('cDec'), [{pts: hist.map(p => [p.t, p.decode]), c: 'var(--green)', fill: true, d: 1, empty: 'Generates when a request is running'}], {max: 50});
+  chart($('cPre'), [{pts: hist.map(p => [p.t, p.prefill]), c: 'var(--green)', dots: true, empty: 'Shows a point when a prompt finishes'}], {max: 500});
+  const arr = v => Array.isArray(v) ? v : [v];
+  const n = Math.max(1, ...hist.map(p => arr(p.gpu).length));
+  const shades = ['var(--blue)', 'var(--green)', 'var(--amber)', 'var(--red)', 'var(--mute)'];
+  const ser = n === 1
+    ? [{pts: hist.map(p => [p.t, arr(p.gpu)[0]]), c: 'var(--blue)', u: '%'},
+       {pts: hist.map(p => [p.t, Array.isArray(p.vram) ? p.vram[0] : p.vram == null ? null : p.vram / tot * 100]), c: 'var(--blue)', o: .45, w: 3, u: '%', empty: 'nvidia-smi not available'}]
+    : [...Array(n).keys()].map(i => ({pts: hist.map(p => [p.t, arr(p.gpu)[i] ?? null]), c: shades[i % shades.length], u: '%', w: 1.8, empty: 'nvidia-smi not available'}));
+  $('gpuKey').innerHTML = n === 1 ? '<span><i style="background:var(--blue)"></i>busy %</span><span><i style="background:var(--blue);opacity:.45"></i>VRAM %</span>'
+    : [...Array(n).keys()].map(i => `<span><i style="background:${shades[i % shades.length]}"></i>GPU ${i}</span>`).join('');
+  chart($('cGpu'), ser, {max: 100, fixed: true});
+  chart($('cPow'), [{pts: hist.map(p => [p.t, p.power]), c: 'var(--amber)', u: ' W'}, {pts: hist.map(p => [p.t, p.temp]), c: 'var(--red)', u: '°', empty: 'nvidia-smi not available'}], {max: 100});
+}
+const ro = new ResizeObserver(drawCharts); ['cDec','cPre','cGpu','cPow'].forEach(id => ro.observe($(id)));
+
+// ---------- readouts
+function since(t) { const s = Math.max(0, Math.round(Date.now() / 1000 - t)); return s < 60 ? s + 's' : s < 3600 ? Math.floor(s/60) + 'm ' + (s%60) + 's' : Math.floor(s/3600) + 'h ' + Math.floor(s%3600/60) + 'm'; }
+function renderStrip() {
+  const sv = stats.server || {}, gs = stats.gpus || [], g = gs[0];
+  const live = sv.live_decode;
+  const sum = k => gs.reduce((a, x) => a + (x[k] || 0), 0);
+  $('rDec').innerHTML = `${fmt(live ?? sv.last_decode, 1)}<u>tok/s</u>`;
+  $('rDecS').textContent = live != null ? 'live, request running' : sv.last_decode != null ? 'last finished request' : 'waiting for a request';
+  $('rPre').innerHTML = `${fmt(sv.last_prefill)}<u>tok/s</u>`;
+  if (g) {
+    const n = gs.length, hot = gs.reduce((a, x) => (x.temperature_gpu ?? -1) > (a.temperature_gpu ?? -1) ? x : a, g);
+    $('rVram').innerHTML = `${fmt(sum('memory_used') / 1024, 1)}<u>/ ${fmt(sum('memory_total') / 1024, 0)} GiB</u>`;
+    $('rVramS').textContent = `${fmt(sum('memory_total') - sum('memory_used'))} MiB free` + (n > 1 ? ` on ${n} cards` : '');
+    $('rGpu').innerHTML = `${fmt(sum('utilization_gpu') / n)}<u>%</u>`;
+    $('rGpuS').textContent = n > 1 ? `average · busiest ${fmt(Math.max(...gs.map(x => x.utilization_gpu || 0)))}%` : `SM ${fmt(g.clocks_sm)} MHz · ${esc(g.pstate || '')}`;
+    $('rPow').innerHTML = `${fmt(sum('power_draw'))}<u>/ ${fmt(sum('power_limit'))} W</u>`;
+    $('rPowS').textContent = sum('power_limit') ? `${fmt(sum('power_draw') / sum('power_limit') * 100)}% of caps` + (n > 1 ? ` · ${fmt(g.power_limit)} W each` : '') : '';
+    $('rTemp').innerHTML = `${fmt(hot.temperature_gpu)}<u>°C</u>`;
+    $('rTempS').textContent = n > 1 ? `hottest: GPU ${gs.indexOf(hot)}` : (g.fan_speed != null ? `fan ${fmt(g.fan_speed)}%` : 'passive cooling');
+  } else ['rVram','rGpu','rPow','rTemp'].forEach(id => { $(id).textContent = '—'; $(id + 'S').textContent = 'no nvidia-smi'; });
+}
+function renderSys() {
+  const g = (stats.gpus || [])[0], m = stats.mem, sv = stats.server || {}, mt = sv.metrics || {};
+  const gs = stats.gpus || [];
+  $('gpuName').textContent = gs.length > 1 ? `${gs.length} GPUs` : g ? `${g.name} · PCIe gen ${fmt(g.pcie_link_gen_current)} x${fmt(g.pcie_link_width_current)}` : '';
+  const bar = (v, max) => max ? `<div class="bar"><i style="width:${Math.min(100, v / max * 100).toFixed(1)}%"></i></div>` : '';
+  let h = '';
+  if (gs.length > 1) h += `<div class="scroll"><table class="gt"><thead><tr><th>GPU</th><th>VRAM</th><th>Busy</th><th>Power</th><th>Temp</th><th>Link</th></tr></thead><tbody>${gs.map((x, i) =>
+      `<tr><td>${i} · ${fmt(x.memory_total / 1024)} GB</td><td>${fmt(x.memory_used / 1024, 1)} GiB${bar(x.memory_used, x.memory_total)}</td><td>${fmt(x.utilization_gpu)}%</td><td>${fmt(x.power_draw)} / ${fmt(x.power_limit)} W</td><td>${fmt(x.temperature_gpu)}°</td><td>g${fmt(x.pcie_link_gen_current)} x${fmt(x.pcie_link_width_current)}</td></tr>`).join('')}</tbody></table></div>`;
+  else if (g) h += `<dl class="kv"><dt>VRAM</dt><dd>${fmt(g.memory_used)} / ${fmt(g.memory_total)} MiB</dd></dl>${bar(g.memory_used, g.memory_total)}`;
+  if (m) h += `<dl class="kv"><dt>Host RAM</dt><dd>${fmt(m.used_gib, 1)} / ${fmt(m.total_gib, 1)} GiB</dd></dl>${bar(m.used_gib, m.total_gib)}`;
+  if (stats.cpu != null) h += `<dl class="kv"><dt>CPU</dt><dd>${fmt(stats.cpu)}% of ${fmt(stats.cpus)} cores</dd></dl>${bar(stats.cpu, 100)}`;
+  const rows = [
+    ['Load average', stats.load ? stats.load.map(v => fmt(v, 2)).join(' · ') : '—'],
+    ['llama-server memory', sv.rss_gib != null ? fmt(sv.rss_gib, 2) + ' GiB resident' : '—'],
+    ['Context window', sv.n_ctx ? fmt(sv.n_ctx) + ' tokens' : '—'],
+    ['Requests running', sv.healthy ? fmt(mt.requests_processing ?? sv.busy) + (mt.requests_deferred ? ` · ${fmt(mt.requests_deferred)} waiting` : '') : '—'],
+    ['Tokens generated', mt.tokens_predicted_total != null ? fmt(mt.tokens_predicted_total) : '—'],
+    ['Prompt tokens read', mt.prompt_tokens_total != null ? fmt(mt.prompt_tokens_total) : '—'],
+    ['Average decode', mt.predicted_tokens_seconds ? fmt(mt.predicted_tokens_seconds, 1) + ' tok/s' : '—'],
+    ['Average prefill', mt.prompt_tokens_seconds ? fmt(mt.prompt_tokens_seconds) + ' tok/s' : '—'],
+    ['GPU memory clock', g ? fmt(g.clocks_mem) + ' MHz' : '—'],
+    ['GPU SM clock', g ? `${fmt(g.clocks_sm)} / ${fmt(g.clocks_max_sm)} MHz` : '—']];
+  h += `<dl class="kv">${rows.map(([a, b]) => `<dt>${a}</dt><dd>${esc(b)}</dd>`).join('')}</dl>`;
+  $('sys').innerHTML = h;
+  const rq = stats.requests || [];
+  $('reqs').innerHTML = rq.length ? rq.slice(0, 10).map(r => `<tr><td>${since(r.t)} ago</td><td>${fmt(r.prompt)}</td><td>${fmt(r.prefill)}</td><td>${fmt(r.gen)}</td><td>${fmt(r.decode, 1)}</td></tr>`).join('')
+    : `<tr><td colspan="5" class="empty">No requests yet. Run a speed test or point a client at the API.</td></tr>`;
+}
+const LABEL = {stopped: 'No model loaded', loading: 'Loading', ready: 'Ready', stopping: 'Unloading', error: 'Failed to start', external: 'Server running (outside panel)'};
+function renderState() {
+  const st = state.state || 'stopped', c = state.config;
+  $('pill').className = 'pill ' + st;
+  $('pill').querySelector('span').textContent = LABEL[st] + (st === 'loading' && state.started ? ' · ' + since(state.started) : '');
+  $('ep').textContent = state.endpoint || '—';
+  const on = c && ['loading','ready','stopping'].includes(st);
+  let h = on ? `<h3>${esc(c.name)}</h3><div class="meta">${esc(c.profile)} · ${fmt(c.ctx)} ctx · ${esc(c.kv_type || 'default')} KV${c.stock ? ' · stock engine' : ''}<br>PID ${esc(state.pid ?? '—')} · up ${state.started ? since(state.started) : '—'}</div>`
+           : st === 'external' ? `<h3>Server on the port</h3><div class="meta">A llama-server answered at ${esc(state.endpoint)}. It was not started here, so stop it from its shell.</div>`
+           : `<h3>Nothing loaded</h3><div class="meta">Pick a config below and load it. Loading Qwen4 takes about a minute while the 11.5 GiB embedding table is read into RAM.</div>`;
+  const sc = cfgs.find(x => x.name === sel);
+  h += `<div class="row">${on ? `<button class="btn stop" id="unload" type="button" ${st === 'stopping' ? 'disabled' : ''}>Unload</button>` : ''}
+        ${on && sc && sc.name === c.name ? '' : `<button class="btn go" id="load" type="button" ${!sc || busy || st === 'stopping' || st === 'external' ? 'disabled' : ''}>${on ? 'Switch to ' + esc(sc ? sc.name : 'selected') : 'Load ' + esc(sc ? sc.name : 'selected')}</button>`}</div>`;
+  if (st === 'error') h += `<div class="err">${esc(state.error)}</div>`;
+  $('cur').innerHTML = h;
+  if ($('load')) $('load').onclick = () => sc && loadCfg(sc);
+  if ($('unload')) $('unload').onclick = unload;
+  document.querySelectorAll('.cfg').forEach(el => el.classList.toggle('live', on && c && el.dataset.name === c.name));
+}
+function renderCfgs() {
+  if (!sel && cfgs.length) sel = (state.config && state.config.name) || cfgs[0].name;
+  $('cfgs').innerHTML = cfgs.map((c, i) => `<label class="cfg${c.name === sel ? ' on' : ''}" data-name="${esc(c.name)}"><input type="radio" name="cfg" value="${i}" ${c.name === sel ? 'checked' : ''}><b>${esc(c.name)}</b>
+    <div class="chips"><span>${esc(c.profile)}</span>${c.ctx ? `<span>${fmt(c.ctx / 1024)}K ctx</span>` : ''}${c.kv_type ? `<span>${esc(c.kv_type)} KV</span>` : ''}${c.stock ? '<span>stock</span>' : ''}${Object.keys(c.env || {}).length ? `<span>${Object.keys(c.env).length} toggles</span>` : ''}${c.builtin ? '<span>built-in</span>' : ''}</div>
+    ${c.note ? `<p>${esc(c.note)}</p>` : ''}</label>`).join('');
+  $('cfgs').querySelectorAll('input').forEach(r => r.onchange = () => { sel = cfgs[+r.value].name; renderCfgs(); renderState(); fillForm(cfgs[+r.value]); });
+}
+const FIELDS = ['name','profile','kv_type','model_path','draft_path','ctx','ub','n_max','draft_ub','cache_ram','power_limit','port','host','threads','alias','api_key_file','note','gpus','split_mode','tensor_split','draft_device'];
+function fillForm(c) {
+  editing = c;
+  const opts = (list, none) => `<option value="">profile default</option>${none ? '<option value="none">none (no drafting)</option>' : ''}` + list.map(m => `<option value="${esc(m.path)}">${esc(m.path)} · ${fmt(m.gib, 1)} GiB</option>`).join('');
+  $('f_model_path').innerHTML = opts(models.filter(m => !m.drafter));
+  $('f_draft_path').innerHTML = opts(models.filter(m => m.drafter), true);
+  FIELDS.forEach(f => {
+    let v = c ? c[f] ?? '' : '';
+    if ((f === 'model_path' || f === 'draft_path') && v && v !== 'none') { const rel = models.find(m => v.endsWith(m.path)); v = rel ? rel.path : v; if (!rel) $('f_' + f).insertAdjacentHTML('beforeend', `<option value="${esc(v)}">${esc(v)}</option>`); }
+    $('f_' + f).value = v;
+  });
+  if (!c) $('f_profile').value = 'qwen4';
+  $('f_stock').checked = !!(c && c.stock);
+  $('f_env').value = Object.entries((c && c.env) || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+  $('edTitle').textContent = c ? (c.builtin ? `Settings: ${c.name}` : `Edit: ${c.name}`) : 'New config';
+  $('delCfg').hidden = !c || c.builtin;
+  if (c && c.builtin) $('f_name').value = c.name + ' (copy)';
+}
+function readForm() {
+  const c = {};
+  FIELDS.forEach(f => { const v = $('f_' + f).value.trim(); if (v !== '') c[f] = /^(ctx|ub|n_max|draft_ub|cache_ram|power_limit|port|threads)$/.test(f) ? Number(v) : v; });
+  c.stock = $('f_stock').checked;
+  c.env = {};
+  for (const line of $('f_env').value.split('\n')) { const m = line.trim().match(/^([A-Z0-9_]+)\s*=\s*(\S*)$/); if (m) c.env[m[1]] = m[2]; else if (line.trim()) throw new Error('Toggle lines look like LLAMA_SM70_NAME=0'); }
+  return c;
+}
+
+// ---------- actions
+async function loadCfg(c) {
+  busy = true; renderState();
+  try {
+    if (['loading','ready'].includes(state.state)) { toast('Unloading the current model…'); await api('/api/unload', {}); }
+    await api('/api/load', {config: c});
+    toast(`Loading ${c.name}…`);
+  } catch (e) { toast(e.message, 6000); }
+  busy = false; await poll();
+}
+async function unload() { try { toast('Unloading…'); await api('/api/unload', {}); } catch (e) { toast(e.message, 6000); } poll(); }
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  try { const c = readForm(); await api('/api/configs', c); sel = c.name; cfgs = await api('/api/configs'); renderCfgs(); renderState(); fillForm(cfgs.find(x => x.name === sel)); toast('Saved'); }
+  catch (er) { toast(er.message, 6000); }
+};
+$('loadForm').onclick = () => { try { loadCfg(readForm()); } catch (e) { toast(e.message, 6000); } };
+$('delCfg').onclick = async () => {
+  if (!editing || editing.builtin) return;
+  try { await api('/api/configs/delete', {name: editing.name}); cfgs = await api('/api/configs'); sel = cfgs[0]?.name; renderCfgs(); renderState(); fillForm(cfgs[0]); toast('Deleted'); } catch (e) { toast(e.message); }
+};
+$('planBtn').onclick = async () => {
+  const b = $('planBtn'); b.disabled = true; $('planMsg').textContent = 'Planning…';
+  try {
+    const r = await api('/api/plan', readForm());
+    $('planOut').hidden = false; $('planOut').textContent = r.report;
+    for (const [k, v] of Object.entries(r.fields)) $('f_' + k).value = v;
+    if (!r.fields.split_mode) ['split_mode', 'tensor_split', 'draft_device'].forEach(k => $('f_' + k).value = '');
+    $('planMsg').textContent = r.fits ? 'Filled in. Save or load to use it.' : 'Does not fit these cards; see the report.';
+  } catch (e) { $('planMsg').textContent = e.message; }
+  b.disabled = false;
+};
+$('newCfg').onclick = () => { fillForm(null); $('ed').open = true; $('f_name').focus(); };
+$('copyEp').onclick = async () => { try { await navigator.clipboard.writeText($('ep').textContent); toast('Copied'); } catch (e) { toast('Copy blocked; select the address instead'); } };
+$('runTest').onclick = async () => {
+  const b = $('runTest'); b.disabled = true; b.textContent = 'Running…';
+  const cells = $('tRes').querySelectorAll('b'); cells.forEach(c => c.textContent = '…');
+  try {
+    const r = await api('/api/test', {prompt_tokens: +$('tP').value, n_predict: +$('tN').value});
+    cells[0].innerHTML = `${fmt(r.prefill)}<u>tok/s</u><em>${fmt(r.prompt_n)} tokens</em>`;
+    cells[1].innerHTML = `${fmt(r.decode, 1)}<u>tok/s</u><em>${fmt(r.gen_n)} tokens</em>`;
+    cells[2].innerHTML = r.draft_n ? `${fmt(r.draft_accepted / r.draft_n * 100)}<u>%</u><em>${fmt(r.draft_accepted)} of ${fmt(r.draft_n)} drafts</em>` : '—';
+    cells[3].innerHTML = `${fmt(r.wall_s, 1)}<u>s</u><em>end to end</em>`;
+  } catch (e) { cells.forEach(c => c.textContent = '—'); toast(e.message, 6000); }
+  b.disabled = false; b.textContent = 'Run';
+};
+
+// ---------- polling
+async function poll() {
+  try {
+    const [s, st] = await Promise.all([api('/api/stats?since=' + lastT), api('/api/state')]);
+    state = st; stats = s;
+    hist = hist.concat(s.history || []).filter(p => st.now - p.t <= 900);
+    if (hist.length) lastT = hist[hist.length - 1].t;
+    renderState(); renderStrip(); renderSys(); drawCharts();
+  } catch (e) { $('pill').className = 'pill error'; $('pill').querySelector('span').textContent = 'Panel unreachable'; }
+}
+let logN = 0;
+async function pollLog() {
+  try {
+    const {lines} = await api('/api/logs'); const el = $('log');
+    if (lines.length !== logN || lines.length) { el.textContent = lines.length ? lines.join('\n') : 'No log yet. Load a model to see llama-server output here.'; logN = lines.length; }
+    if ($('follow').checked) el.scrollTop = el.scrollHeight;
+  } catch (e) {}
+}
+async function boot() {
+  try {
+    [cfgs, {models} = {}] = await Promise.all([api('/api/configs'), api('/api/models')]);
+    state = await api('/api/state');
+    sel = (state.config && state.config.name) || cfgs[0]?.name;
+    renderCfgs(); fillForm(cfgs.find(c => c.name === sel));
+  } catch (e) {}
+  poll(); pollLog();
+}
+boot();
+setInterval(poll, 1000);
+setInterval(pollLog, 2500);
+}
+</script>
+</body>
+</html>

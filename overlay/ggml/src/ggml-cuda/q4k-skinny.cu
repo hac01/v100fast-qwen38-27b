@@ -13,6 +13,7 @@
 #include "iq-skinny.cuh"
 
 #include <algorithm>
+#include <type_traits>
 #include <vector>
 
 // sentinel object whose address tags a repacked Q4_K tensor (not const: it is stored in tensor->extra)
@@ -1369,14 +1370,14 @@ static __global__ void q4k_skinny_hc_up_pre_q6k_kernel(
 #endif
 }
 
-// Wave 7E-1: 80-SM 8-col/CTA Qwen4 HC-up-pre Q6_K kernel (grid = n_embd / 8 = 256 CTAs vs 64 CTAs).
+// Wave 7E-1 + generalized codec/K: 80-SM 8-col/CTA HC-up-pre kernel (grid = n_embd / 8).
 // Maps the 4 quad-pairs of each warp to the 4 HC streams (ih = 0..3) simultaneously for 8 output cols:
-// - 4x more CTAs (lights up all 80 V100 SMs at 3.2 CTAs/SM instead of leaving 16 SMs idle)
-// - 4x fewer registers per thread (1 meta + 2 recs instead of 4 meta + 8 recs -> 4 CTAs/SM occupancy)
-// - 2 barriers total instead of 7 + warp-shuffle HC stream reduction (bit-exact deterministic order)
-template <bool WRITE_F16>
+// - 4x more CTAs (256 CTAs at n_embd=2048, 320 CTAs at n_embd=2560 -> 4 CTAs/SM exact wave on 80 SMs)
+// - Supports Q6_K, Q5_K, Q4_K, IQ4_XS and any hc_low_rank multiple of 256 (e.g., 256 or 512)
+// - 2 barriers for K=256 + warp-shuffle HC stream reduction (bit-exact deterministic order)
+template <ggml_type T, bool WRITE_F16>
 __launch_bounds__(256, 4)
-static __global__ void q4k_skinny_hc_up_pre_q6k_8col_kernel(
+static __global__ void q4k_skinny_hc_up_pre_8col_kernel(
         const uint8_t * __restrict__ codes,
         const float   * __restrict__ lo_in,
         const float   * __restrict__ xn,
@@ -1384,71 +1385,82 @@ static __global__ void q4k_skinny_hc_up_pre_q6k_8col_kernel(
         half          * __restrict__ dst_f16,
         const int64_t s_lo1,
         const int     n_embd,
+        const int     k_lo,
         const int     m,
         const float   scale) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    using codec = qskinny_codec<GGML_TYPE_Q6_K>;
+    using codec = qskinny_codec<T>;
     __shared__ half  s_in[8][256];
     __shared__ float partials[8][256];
 
     const int tid      = threadIdx.x;
     const int lane     = tid & 31;
-    const int warp     = tid >> 5;   // 0..7 == sub_block (K = 256 -> 8 sub-blocks)
+    const int warp     = tid >> 5;        // 0..7 == sub_block within 256-elem super-block
     const int quadpair = (lane >> 2) & 3; // 0..3 == ih (HC stream!)
     const int row      = (lane & 3) + ((lane & 16) ? 4 : 0);
-    const int group    = warp << 1;
-
-    for (int t = 0; t < m; ++t) {
-        const float v = lo_in[(int64_t) t * s_lo1 + tid];
-        s_in[t][tid] = __float2half(v / (1.0f + __expf(-v)));
-    }
-    __syncthreads();
-
-    uint4 in[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        in[j] = make_uint4(0, 0, 0, 0);
-    }
-    if (row < m) {
-        const half * in_row = &s_in[row][group * 16];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            in[j] = *reinterpret_cast<const uint4 *>(in_row + 8 * j);
-        }
-    }
 
     const int n          = 4 * n_embd;
+    const int n_sb       = k_lo >> 8;     // k_lo / 256 (1 for hc_low_rank=256, 2 for 512)
     const int n_tiles_hc = n_embd >> 5;
     const int tile_col   = (int) blockIdx.x >> 2;
     const int sub_qp     = (int) blockIdx.x & 3;
     const int src_lane   = (sub_qp << 2) | (lane & 19);
     const int tile_idx   = tile_col + quadpair * n_tiles_hc;
 
-    const size_t tile_bytes = (size_t) 16 * 32 * codec::record_bytes;
-    const uint8_t * meta_base = codes + codec::codes_bytes((size_t) n, 256u);
-    const typename codec::meta_t meta = codec::load_meta(meta_base + (size_t) codec::meta_bytes * ((size_t) tile_idx * 32 + src_lane));
-    const uint8_t * cb = codes + (size_t) tile_idx * tile_bytes;
-    qskinny_code recs[2];
-    recs[0] = qskinny_load_group_record<GGML_TYPE_Q6_K>(cb + (size_t) (group + 0) * 32 * codec::record_bytes, src_lane);
-    recs[1] = qskinny_load_group_record<GGML_TYPE_Q6_K>(cb + (size_t) (group + 1) * 32 * codec::record_bytes, src_lane);
-
-    const unsigned * a0 = reinterpret_cast<const unsigned *>(&in[0]);
-    const unsigned * a1 = reinterpret_cast<const unsigned *>(&in[1]);
-    const unsigned * a2 = reinterpret_cast<const unsigned *>(&in[2]);
-    const unsigned * a3 = reinterpret_cast<const unsigned *>(&in[3]);
+    const size_t tile_bytes   = (size_t) (k_lo >> 4) * 32 * codec::record_bytes;
+    const uint8_t * meta_base = codes + codec::codes_bytes((size_t) n, (size_t) k_lo);
+    const uint8_t * cb        = codes + (size_t) tile_idx * tile_bytes;
 
     float accum[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-    half2 weights[16];
-    codec::decode(recs, meta, warp, weights);
-    const unsigned * b = reinterpret_cast<const unsigned *>(weights);
-    Q4K_SKINNY_MMA_8N8K4(accum, a0[0], a0[1], b[0],  b[1]);
-    Q4K_SKINNY_MMA_8N8K4(accum, a0[2], a0[3], b[2],  b[3]);
-    Q4K_SKINNY_MMA_8N8K4(accum, a1[0], a1[1], b[4],  b[5]);
-    Q4K_SKINNY_MMA_8N8K4(accum, a1[2], a1[3], b[6],  b[7]);
-    Q4K_SKINNY_MMA_8N8K4(accum, a2[0], a2[1], b[8],  b[9]);
-    Q4K_SKINNY_MMA_8N8K4(accum, a2[2], a2[3], b[10], b[11]);
-    Q4K_SKINNY_MMA_8N8K4(accum, a3[0], a3[1], b[12], b[13]);
-    Q4K_SKINNY_MMA_8N8K4(accum, a3[2], a3[3], b[14], b[15]);
+
+    for (int kb = 0; kb < n_sb; ++kb) {
+        if (kb > 0) {
+            __syncthreads();
+        }
+        const int k_off = kb << 8;
+        for (int t = 0; t < m; ++t) {
+            const float v = lo_in[(int64_t) t * s_lo1 + k_off + tid];
+            s_in[t][tid] = __float2half(v / (1.0f + __expf(-v)));
+        }
+        __syncthreads();
+
+        uint4 in[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            in[j] = make_uint4(0, 0, 0, 0);
+        }
+        if (row < m) {
+            const half * in_row = &s_in[row][warp * 32];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                in[j] = *reinterpret_cast<const uint4 *>(in_row + 8 * j);
+            }
+        }
+
+        const int group = ((kb << 3) + warp) << 1;
+        const typename codec::meta_t meta = codec::load_meta(
+            meta_base + ((size_t) kb * n + (size_t) tile_idx * 32 + src_lane) * codec::meta_bytes);
+        qskinny_code recs[2];
+        recs[0] = qskinny_load_group_record<T>(cb + (size_t) (group + 0) * 32 * codec::record_bytes, src_lane);
+        recs[1] = qskinny_load_group_record<T>(cb + (size_t) (group + 1) * 32 * codec::record_bytes, src_lane);
+
+        const unsigned * a0 = reinterpret_cast<const unsigned *>(&in[0]);
+        const unsigned * a1 = reinterpret_cast<const unsigned *>(&in[1]);
+        const unsigned * a2 = reinterpret_cast<const unsigned *>(&in[2]);
+        const unsigned * a3 = reinterpret_cast<const unsigned *>(&in[3]);
+
+        half2 weights[16];
+        codec::decode(recs, meta, warp, weights);
+        const unsigned * b = reinterpret_cast<const unsigned *>(weights);
+        Q4K_SKINNY_MMA_8N8K4(accum, a0[0], a0[1], b[0],  b[1]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a0[2], a0[3], b[2],  b[3]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a1[0], a1[1], b[4],  b[5]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a1[2], a1[3], b[6],  b[7]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a2[0], a2[1], b[8],  b[9]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a2[2], a2[3], b[10], b[11]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a3[0], a3[1], b[12], b[13]);
+        Q4K_SKINNY_MMA_8N8K4(accum, a3[2], a3[3], b[14], b[15]);
+    }
 
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -1481,7 +1493,7 @@ static __global__ void q4k_skinny_hc_up_pre_q6k_8col_kernel(
     }
 #else
     NO_DEVICE_CODE;
-    GGML_UNUSED_VARS(codes, lo_in, xn, dst, dst_f16, s_lo1, n_embd, m, scale);
+    GGML_UNUSED_VARS(codes, lo_in, xn, dst, dst_f16, s_lo1, n_embd, k_lo, m, scale);
 #endif
 }
 
@@ -1916,8 +1928,8 @@ static void q4k_skinny_mul_mat_launch_t(const uint8_t * codes, const half * inpu
     if (nt_on && m >= 2 && n % 64 == 0) {
         if (m <= 8) {
             if (wavefix_on && (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K || T == GGML_TYPE_IQ4_XS)) {
-                if (n <= 2048 && config.split_k == 16) {
-                    // K/V projections (n=1024): 32 CTAs instead of 16 -> 2x active SMs!
+                if (n <= 2560 && config.split_k == 16) {
+                    // K/V (n=1024 -> 32 CTAs), Qwen4 out (n=2048 -> 64 CTAs), Flash-Next out (n=2560 -> 80 CTAs = 100% 80-SM saturation vs 40 CTAs 50% idle!)
                     q4k_skinny_nt_kernel<T, 16, 1, 1, 1, 1><<<n / 32, 32 * 16, 0, stream>>>(codes, input, output, n, k, m);
                     CUDA_CHECK(cudaGetLastError());
                     return;
@@ -1932,8 +1944,8 @@ static void q4k_skinny_mul_mat_launch_t(const uint8_t * codes, const half * inpu
                     const char * e = getenv("LLAMA_SM70_SKINNY_N12288");
                     return e && e[0] == '1';
                 }();
-                if (n12288_1t && n / 64 == 192) {
-                    // Qwen4 attn_qkv_gate (n=12288, k=2048): 384 CTAs @ 4 CTAs/SM (96% wave eff vs 192 CTAs 80%)
+                if (n12288_1t && n / 64 >= 160 && n / 64 <= 256) {
+                    // Qwen4/Flash-Next tall attn_qkv_gate (n=10240..16384): 320-512 CTAs @ 4 CTAs/SM (exact wave fill on 80 SMs)
                     q4k_skinny_nt_kernel<T, 8, 1, 1, 1, 3><<<n / 32, 32 * 8, 0, stream>>>(codes, input, output, n, k, m);
                     CUDA_CHECK(cudaGetLastError());
                     return;
@@ -2932,7 +2944,10 @@ bool ggml_cuda_q4k_skinny_hc_up_pre(ggml_backend_cuda_context & ctx,
     const ggml_tensor * lo_in = silu_node->src[0];
     const ggml_tensor * w_up  = mm_node->src[0];
     const ggml_tensor * xn    = hc_pre_node->src[0];
-    if (!lo_in || !w_up || !xn || !ggml_cuda_q4k_skinny_is_repacked(w_up) || w_up->type != GGML_TYPE_Q6_K) {
+    const bool type_ok = w_up != nullptr &&
+        (w_up->type == GGML_TYPE_Q6_K || w_up->type == GGML_TYPE_Q5_K ||
+         w_up->type == GGML_TYPE_Q4_K || w_up->type == GGML_TYPE_IQ4_XS);
+    if (!lo_in || !w_up || !xn || !ggml_cuda_q4k_skinny_is_repacked(w_up) || !type_ok) {
         return false;
     }
     if (lo_in->type != GGML_TYPE_F32 || xn->type != GGML_TYPE_F32 || hc_pre_node->type != GGML_TYPE_F32) {
@@ -2941,9 +2956,10 @@ bool ggml_cuda_q4k_skinny_hc_up_pre(ggml_backend_cuda_context & ctx,
     const int64_t n_embd   = xn->ne[0];
     const int64_t hc       = xn->ne[1];
     const int64_t n_tokens = xn->ne[2];
-    if (hc != 4 || w_up->ne[0] != 256 || w_up->ne[1] != 4 * n_embd || (n_embd & 31) != 0 ||
+    const int64_t k_lo     = w_up->ne[0];
+    if (hc != 4 || k_lo < 256 || (k_lo & 255) != 0 || w_up->ne[1] != 4 * n_embd || (n_embd & 31) != 0 ||
         n_tokens < 1 || n_tokens > 8 ||
-        lo_in->ne[0] != 256 || lo_in->ne[1] != n_tokens || lo_in->ne[2] != 1 || lo_in->ne[3] != 1 ||
+        lo_in->ne[0] != k_lo || lo_in->ne[1] != n_tokens || lo_in->ne[2] != 1 || lo_in->ne[3] != 1 ||
         xn->ne[3] != 1 || hc_pre_node->ne[0] != n_embd || hc_pre_node->ne[1] != n_tokens ||
         hc_pre_node->ne[2] != 1 || hc_pre_node->ne[3] != 1) {
         return false;
@@ -2965,18 +2981,29 @@ bool ggml_cuda_q4k_skinny_hc_up_pre(ggml_backend_cuda_context & ctx,
     }();
     cudaStream_t stream = ctx.stream();
 
-    if (use_80sm) {
+    auto launch_8col = [&](auto type_tag) {
+        constexpr ggml_type TT = decltype(type_tag)::value;
         const uint32_t grid_x = (uint32_t) (n_embd >> 3);
         if (write_f16) {
-            q4k_skinny_hc_up_pre_q6k_8col_kernel<true><<<grid_x, 256, 0, stream>>>(
+            q4k_skinny_hc_up_pre_8col_kernel<TT, true><<<grid_x, 256, 0, stream>>>(
                 (const uint8_t *) w_up->data, (const float *) lo_in->data, (const float *) xn->data,
                 (float *) hc_pre_node->data, (half *) ctx.f16_act_buf,
-                s_lo1, (int) n_embd, (int) n_tokens, scale);
+                s_lo1, (int) n_embd, (int) k_lo, (int) n_tokens, scale);
         } else {
-            q4k_skinny_hc_up_pre_q6k_8col_kernel<false><<<grid_x, 256, 0, stream>>>(
+            q4k_skinny_hc_up_pre_8col_kernel<TT, false><<<grid_x, 256, 0, stream>>>(
                 (const uint8_t *) w_up->data, (const float *) lo_in->data, (const float *) xn->data,
                 (float *) hc_pre_node->data, nullptr,
-                s_lo1, (int) n_embd, (int) n_tokens, scale);
+                s_lo1, (int) n_embd, (int) k_lo, (int) n_tokens, scale);
+        }
+    };
+
+    if (use_80sm || w_up->type != GGML_TYPE_Q6_K || k_lo != 256) {
+        switch (w_up->type) {
+            case GGML_TYPE_Q6_K:   launch_8col(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{});   break;
+            case GGML_TYPE_Q5_K:   launch_8col(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});   break;
+            case GGML_TYPE_Q4_K:   launch_8col(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});   break;
+            case GGML_TYPE_IQ4_XS: launch_8col(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{}); break;
+            default: return false;
         }
     } else {
         const uint32_t grid_x = (uint32_t) (n_embd >> 5);

@@ -625,11 +625,14 @@ static void run_fa96_t(
     }();
     auto kfn = use_ldg ? sm70_fa96_decode_kernel<GQA, KM, VM, MM, true>
                        : sm70_fa96_decode_kernel<GQA, KM, VM, MM, false>;
-    static bool attr_set[2] = {false, false};
+    // cudaFuncSetAttribute is per device: remember it per GPU, or every card after the first
+    // launches with the 48 KB default and fails (multi-GPU / layer split).
+    static bool attr_set[GGML_CUDA_MAX_DEVICES][2] = {};
     const int ai = use_ldg ? 1 : 0;
-    if (!attr_set[ai]) {
+    const int attr_dev = ggml_cuda_get_device();
+    if (!attr_set[attr_dev][ai]) {
         CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes));
-        attr_set[ai] = true;
+        attr_set[attr_dev][ai] = true;
     }
     kfn<<<grid, kThreads, kSmemBytes, stream>>>(
         q, q_row, q_head, k, v, k_row, k_head, v_row, v_head,
@@ -1076,10 +1079,11 @@ static void run_fa48_t(
         float * partial_acc, float * partial_m, float * partial_l,
         const half * mask_kv, int64_t mask_kv_stride) {
     auto kfn = sm70_fa48_decode_kernel<GQA, KM, VM, MM>;
-    static bool attr_set = false;
-    if (!attr_set) {
+    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {};  // per device, see sm70_fa96_decode launch
+    const int attr_dev = ggml_cuda_get_device();
+    if (!attr_set[attr_dev]) {
         CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes48));
-        attr_set = true;
+        attr_set[attr_dev] = true;
     }
     kfn<<<grid, kThreads48, kSmemBytes48, stream>>>(
         q, q_row, q_head, k, v, k_row, k_head, v_row, v_head,

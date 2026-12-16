@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-#define Q8S_MAX_N 64
+#define Q8S_MAX_N 128
 #define Q8S_MAX_M 16
 
 // Single-pass float4-vectorized multi-row Q8_0 small-N matmul (Stage 7E-v2).

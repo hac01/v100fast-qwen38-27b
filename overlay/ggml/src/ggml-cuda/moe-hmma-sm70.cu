@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 namespace moe_hmma_sm70 {
 
@@ -178,6 +179,23 @@ static __device__ __forceinline__ void decode_4nibbles_q4k_seq(
     h23_out = __hfma2(q23, scale2, neg_m2);
 }
 
+// Branchless 5-instruction FP16 decode of 4 unsigned byte magnitudes (packed in grid32) + 4 sign bits (in sign4[0..3]).
+// Exact for any uint8_t in [0, 255] because FP16 exponent 0x6400 (= 1024.0) has ULP == 1.0.
+static __device__ __forceinline__ void decode_4grid_signed_seq(
+        const unsigned grid32, const unsigned sign4, const half2 neg1024, const half2 scale2,
+        half2 & h01_out, half2 & h23_out) {
+    const unsigned p01 = __byte_perm(grid32, 0x6400u, 0x5150u);
+    const unsigned p23 = __byte_perm(grid32, 0x6400u, 0x5352u);
+    const half2 q01 = __hadd2(*reinterpret_cast<const half2 *>(&p01), neg1024);
+    const half2 q23 = __hadd2(*reinterpret_cast<const half2 *>(&p23), neg1024);
+    const unsigned s01 = ((sign4 & 1u) << 15) | ((sign4 & 2u) << 30);
+    const unsigned s23 = ((sign4 & 4u) << 13) | ((sign4 & 8u) << 28);
+    const unsigned q01_u = *reinterpret_cast<const unsigned *>(&q01) ^ s01;
+    const unsigned q23_u = *reinterpret_cast<const unsigned *>(&q23) ^ s23;
+    h01_out = __hmul2(*reinterpret_cast<const half2 *>(&q01_u), scale2);
+    h23_out = __hmul2(*reinterpret_cast<const half2 *>(&q23_u), scale2);
+}
+
 // Register-only Q4_K scale/min extraction from uint4 hdr (no &hdr taken -> STACK:0!).
 static __device__ __forceinline__ void get_scale_min_k4_reg(
         const int ib, const uint4 hdr, uint32_t & sc, uint32_t & m) {
@@ -209,17 +227,30 @@ template <int N_ROWS> struct raw_sb_storage<GGML_TYPE_Q4_K, N_ROWS> {
     uint4 qs[N_ROWS][9];   // N_ROWS * 144 B (stride 36 banks -> 0 uint4 bank conflicts!)
 };
 
+template <int N_ROWS> struct raw_sb_storage<GGML_TYPE_IQ3_S, N_ROWS> {
+    uint16_t raw[N_ROWS][56]; // 55 x uint16_t (110 B) + 1 pad = 112 B (N_ROWS=128 -> 14,336 B, total SMEM 39.2 KB < 48 KB!)
+};
+
+template <int N_ROWS> struct raw_sb_storage<GGML_TYPE_IQ3_XXS, N_ROWS> {
+    uint16_t raw[N_ROWS][50]; // 49 x uint16_t (98 B) + 1 pad = 100 B (N_ROWS=128 -> 12,800 B, total SMEM 37.6 KB < 48 KB!)
+};
+
+template <int N_ROWS> struct raw_sb_storage<GGML_TYPE_IQ4_NL, N_ROWS> {
+    uint16_t raw[N_ROWS][72]; // 8 x block_iq4_nl (8 * 18 B = 144 B -> 72 uint16_t; N_ROWS=128 -> 18,432 B, total SMEM 43.3 KB < 48 KB!)
+};
+
 // 100%-coalesced 8-threads/row load of N_ROWS superblocks.
 template <ggml_type T, int N_ROWS, int N_THREADS>
 static __device__ __forceinline__ void load_raw_superblocks(
         raw_sb_storage<T, N_ROWS> & s_raw,
         const char * __restrict__ w_exp,
         const int64_t s01_bytes,
-        const int n0, const int N, const int sb, const int local_tid) {
+        const int n0, const int N, const int sb, const int local_tid, const int K = 0) {
     constexpr int kRowsPerPass = N_THREADS >> 3;
     constexpr int kPasses      = N_ROWS / kRowsPerPass;
     const int r_base = local_tid >> 3;
     const int lane8  = local_tid & 7;
+    const int n_blk_sb = (T == GGML_TYPE_IQ4_NL) ? min(8, (K - (sb << 8)) >> 5) : 8;
 
 #pragma unroll
     for (int p = 0; p < kPasses; ++p) {
@@ -240,6 +271,34 @@ static __device__ __forceinline__ void load_raw_superblocks(
                 if (lane8 == 0) {
                     s_raw.hdr[row] = __ldg(reinterpret_cast<const uint4 *>(blk));
                 }
+            } else if constexpr (T == GGML_TYPE_IQ3_S) {
+                const block_iq3_s * blk = reinterpret_cast<const block_iq3_s *>(w_exp + (int64_t) g_row * s01_bytes) + sb;
+                const uint16_t * src16 = reinterpret_cast<const uint16_t *>(blk);
+#pragma unroll
+                for (int j = lane8; j < 55; j += 8) {
+                    s_raw.raw[row][j] = __ldg(src16 + j);
+                }
+            } else if constexpr (T == GGML_TYPE_IQ3_XXS) {
+                const block_iq3_xxs * blk = reinterpret_cast<const block_iq3_xxs *>(w_exp + (int64_t) g_row * s01_bytes) + sb;
+                const uint16_t * src16 = reinterpret_cast<const uint16_t *>(blk);
+#pragma unroll
+                for (int j = lane8; j < 49; j += 8) {
+                    s_raw.raw[row][j] = __ldg(src16 + j);
+                }
+            } else if constexpr (T == GGML_TYPE_IQ4_NL) {
+                if (lane8 < n_blk_sb) {
+                    const block_iq4_nl * blk = reinterpret_cast<const block_iq4_nl *>(w_exp + (int64_t) g_row * s01_bytes) + (sb << 3) + lane8;
+                    const uint16_t * src16 = reinterpret_cast<const uint16_t *>(blk);
+#pragma unroll
+                    for (int j = 0; j < 9; ++j) {
+                        s_raw.raw[row][lane8 * 9 + j] = __ldg(src16 + j);
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 9; ++j) {
+                        s_raw.raw[row][lane8 * 9 + j] = 0u;
+                    }
+                }
             }
         } else {
             if constexpr (T == GGML_TYPE_IQ4_XS) {
@@ -249,8 +308,26 @@ static __device__ __forceinline__ void load_raw_superblocks(
             } else if constexpr (T == GGML_TYPE_Q4_K) {
                 s_raw.qs[row][lane8] = make_uint4(0u, 0u, 0u, 0u);
                 if (lane8 == 0) { s_raw.hdr[row] = make_uint4(0u, 0u, 0u, 0u); }
+            } else if constexpr (T == GGML_TYPE_IQ3_S) {
+#pragma unroll
+                for (int j = lane8; j < 55; j += 8) {
+                    s_raw.raw[row][j] = 0u;
+                }
+            } else if constexpr (T == GGML_TYPE_IQ3_XXS) {
+#pragma unroll
+                for (int j = lane8; j < 49; j += 8) {
+                    s_raw.raw[row][j] = 0u;
+                }
+            } else if constexpr (T == GGML_TYPE_IQ4_NL) {
+#pragma unroll
+                for (int j = 0; j < 9; ++j) {
+                    s_raw.raw[row][lane8 * 9 + j] = 0u;
+                }
             }
         }
+    }
+    if constexpr (T != GGML_TYPE_IQ4_NL) {
+        GGML_UNUSED_VARS(K, n_blk_sb);
     }
 }
 
@@ -315,6 +392,82 @@ static __device__ __forceinline__ void decode_subblock_from_smem_swiz(
 
         *reinterpret_cast<uint4 *>(&sB[row][swiz_k(row, half_idx * 16 + 0)]) = *reinterpret_cast<const uint4 *>(o0);
         *reinterpret_cast<uint4 *>(&sB[row][swiz_k(row, half_idx * 16 + 8)]) = *reinterpret_cast<const uint4 *>(o1);
+    } else if constexpr (T == GGML_TYPE_IQ3_S) {
+        const uint8_t * b = reinterpret_cast<const uint8_t *>(s_raw.raw[row]);
+        const float d     = __half2float(__ushort_as_half(s_raw.raw[row][0]));
+        const int sc_nib  = (int) ((b[106 + (ib >> 1)] >> ((ib & 1) << 2)) & 0x0Fu);
+        const half2 scale2 = __float2half2_rn(d * (float) (1 + 2 * sc_nib));
+
+        const uint8_t * qs_p = b + 2 + ib * 8 + half_idx * 4;
+        const unsigned qh    = (unsigned) b[66 + ib];
+        const unsigned sg0   = (unsigned) b[74 + ib * 4 + half_idx * 2 + 0];
+        const unsigned sg1   = (unsigned) b[74 + ib * 4 + half_idx * 2 + 1];
+
+        const int il0 = half_idx * 2 + 0;
+        const int il1 = half_idx * 2 + 1;
+        const unsigned g0 = iq3s_grid[(unsigned) qs_p[0] | ((qh << (8 - 2 * il0)) & 256u)];
+        const unsigned g1 = iq3s_grid[(unsigned) qs_p[1] | ((qh << (7 - 2 * il0)) & 256u)];
+        const unsigned g2 = iq3s_grid[(unsigned) qs_p[2] | ((qh << (8 - 2 * il1)) & 256u)];
+        const unsigned g3 = iq3s_grid[(unsigned) qs_p[3] | ((qh << (7 - 2 * il1)) & 256u)];
+
+        const unsigned neg1024_bits = 0xE400E400u;
+        const half2 neg1024 = *reinterpret_cast<const half2 *>(&neg1024_bits);
+
+        half2 o0[4], o1[4];
+        decode_4grid_signed_seq(g0, sg0 & 0x0Fu,        neg1024, scale2, o0[0], o0[1]);
+        decode_4grid_signed_seq(g1, (sg0 >> 4) & 0x0Fu, neg1024, scale2, o0[2], o0[3]);
+        decode_4grid_signed_seq(g2, sg1 & 0x0Fu,        neg1024, scale2, o1[0], o1[1]);
+        decode_4grid_signed_seq(g3, (sg1 >> 4) & 0x0Fu, neg1024, scale2, o1[2], o1[3]);
+
+        *reinterpret_cast<uint4 *>(&sB[row][swiz_k(row, half_idx * 16 + 0)]) = *reinterpret_cast<const uint4 *>(o0);
+        *reinterpret_cast<uint4 *>(&sB[row][swiz_k(row, half_idx * 16 + 8)]) = *reinterpret_cast<const uint4 *>(o1);
+    } else if constexpr (T == GGML_TYPE_IQ3_XXS) {
+        const uint8_t * b   = reinterpret_cast<const uint8_t *>(s_raw.raw[row]);
+        const float d       = __half2float(__ushort_as_half(s_raw.raw[row][0]));
+        const uint32_t aux32 = (uint32_t) s_raw.raw[row][33 + 2 * ib] | ((uint32_t) s_raw.raw[row][34 + 2 * ib] << 16);
+        const half2 scale2  = __float2half2_rn(d * (0.5f + (float) (aux32 >> 28)) * 0.5f);
+
+        const uint8_t * q3 = b + 2 + ib * 8 + half_idx * 4;
+        const int il0 = half_idx * 2 + 0;
+        const int il1 = half_idx * 2 + 1;
+        const unsigned v7_0 = (aux32 >> (7 * il0)) & 0x7Fu;
+        const unsigned v7_1 = (aux32 >> (7 * il1)) & 0x7Fu;
+        const unsigned sg0  = v7_0 | ((__popc(v7_0) & 1u) << 7);
+        const unsigned sg1  = v7_1 | ((__popc(v7_1) & 1u) << 7);
+
+        const unsigned g0 = iq3xxs_grid[q3[0]];
+        const unsigned g1 = iq3xxs_grid[q3[1]];
+        const unsigned g2 = iq3xxs_grid[q3[2]];
+        const unsigned g3 = iq3xxs_grid[q3[3]];
+
+        const unsigned neg1024_bits = 0xE400E400u;
+        const half2 neg1024 = *reinterpret_cast<const half2 *>(&neg1024_bits);
+
+        half2 o0[4], o1[4];
+        decode_4grid_signed_seq(g0, sg0 & 0x0Fu,        neg1024, scale2, o0[0], o0[1]);
+        decode_4grid_signed_seq(g1, (sg0 >> 4) & 0x0Fu, neg1024, scale2, o0[2], o0[3]);
+        decode_4grid_signed_seq(g2, sg1 & 0x0Fu,        neg1024, scale2, o1[0], o1[1]);
+        decode_4grid_signed_seq(g3, (sg1 >> 4) & 0x0Fu, neg1024, scale2, o1[2], o1[3]);
+
+        *reinterpret_cast<uint4 *>(&sB[row][swiz_k(row, half_idx * 16 + 0)]) = *reinterpret_cast<const uint4 *>(o0);
+        *reinterpret_cast<uint4 *>(&sB[row][swiz_k(row, half_idx * 16 + 8)]) = *reinterpret_cast<const uint4 *>(o1);
+    } else if constexpr (T == GGML_TYPE_IQ4_NL) {
+        const uint16_t * bp = s_raw.raw[row] + ib * 9;
+        const float d       = __half2float(__ushort_as_half(bp[0]));
+        const half2 scale2  = __float2half2_rn(d);
+        const unsigned q0   = (unsigned) bp[1 + half_idx * 4 + 0] | ((unsigned) bp[1 + half_idx * 4 + 1] << 16);
+        const unsigned q1   = (unsigned) bp[1 + half_idx * 4 + 2] | ((unsigned) bp[1 + half_idx * 4 + 3] << 16);
+        const unsigned neg1152_bits = 0xE480E480u;
+        const half2 neg1152 = *reinterpret_cast<const half2 *>(&neg1152_bits);
+
+        half2 lo[4], hi[4];
+        decode_4nibbles_iq4_seq(q0,      neg1152, scale2, lo[0], lo[1]);
+        decode_4nibbles_iq4_seq(q1,      neg1152, scale2, lo[2], lo[3]);
+        decode_4nibbles_iq4_seq(q0 >> 4, neg1152, scale2, hi[0], hi[1]);
+        decode_4nibbles_iq4_seq(q1 >> 4, neg1152, scale2, hi[2], hi[3]);
+
+        *reinterpret_cast<uint4 *>(&sB[row][swiz_k(row, half_idx * 8)])      = *reinterpret_cast<const uint4 *>(lo);
+        *reinterpret_cast<uint4 *>(&sB[row][swiz_k(row, half_idx * 8 + 16)]) = *reinterpret_cast<const uint4 *>(hi);
     }
 }
 
@@ -379,7 +532,7 @@ static __global__ void moe_hmma_sm70_kernel(
     const int n_base_w = warp_n * 32;
     const int b_lane_r = k_get_i();
     const int a_lane_r = m_base_w + lane;
-    const int n_sb     = K >> 8;
+    const int n_sb     = (K + 255) >> 8;
 
     const int r_a      = tid >> 2;
     const int c_a      = (tid & 3) << 3;
@@ -387,7 +540,7 @@ static __global__ void moe_hmma_sm70_kernel(
     const int64_t a_row_off = (r_a < m_tile) ? ((int64_t) s_src_row[r_a] * K + c_a) : -1;
 
     // Prologue: load sb=0 raw + A(0) -> decode ib=0 into stage 0
-    load_raw_superblocks<T, kBN, 256>(s_raw, w_exp, s01_bytes, n0, N, 0, tid);
+    load_raw_superblocks<T, kBN, 256>(s_raw, w_exp, s01_bytes, n0, N, 0, tid, K);
     uint4 a_pf = (a_row_off >= 0) ? *reinterpret_cast<const uint4 *>(A_f16 + a_row_off) : make_uint4(0u, 0u, 0u, 0u);
     *reinterpret_cast<uint4 *>(&sA[0][r_a][c_a_swiz]) = a_pf;
     __syncthreads();
@@ -395,12 +548,13 @@ static __global__ void moe_hmma_sm70_kernel(
     __syncthreads();
 
     for (int sb = 0; sb < n_sb; ++sb) {
-        for (int ib = 0; ib < 8; ++ib) {
+        const int ib_lim = (T == GGML_TYPE_IQ4_NL && sb + 1 == n_sb) ? ((K - (sb << 8)) >> 5) : 8;
+        for (int ib = 0; ib < ib_lim; ++ib) {
             const int cur = ib & 1;
             const int nxt = cur ^ 1;
 
             // Prefetch next A_f16 (ib+1 or sb+1,ib=0) BEFORE HMMA so latency hides behind 32 HMMA.884 ops!
-            if (ib < 7) {
+            if (ib + 1 < ib_lim) {
                 if (a_row_off >= 0) {
                     a_pf = *reinterpret_cast<const uint4 *>(A_f16 + a_row_off + (sb << 8) + ((ib + 1) << 5));
                 }
@@ -443,7 +597,7 @@ static __global__ void moe_hmma_sm70_kernel(
                 }
             }
 
-            if (ib < 7) {
+            if (ib + 1 < ib_lim) {
                 // Store prefetched A + decode ib+1 into alternate stage: ZERO WAR hazard with cur, 1 single barrier!
                 *reinterpret_cast<uint4 *>(&sA[nxt][r_a][c_a_swiz]) = a_pf;
                 decode_subblock_from_smem_swiz<T, kBN>(sB[nxt], s_raw, n0, N, ib + 1, tid);
@@ -451,7 +605,7 @@ static __global__ void moe_hmma_sm70_kernel(
             } else if (sb + 1 < n_sb) {
                 // Advance to next superblock into stage 0 (cur was stage 1, so sA[0]/sB[0]/s_raw are free!)
                 *reinterpret_cast<uint4 *>(&sA[0][r_a][c_a_swiz]) = a_pf;
-                load_raw_superblocks<T, kBN, 256>(s_raw, w_exp, s01_bytes, n0, N, sb + 1, tid);
+                load_raw_superblocks<T, kBN, 256>(s_raw, w_exp, s01_bytes, n0, N, sb + 1, tid, K);
                 __syncthreads();
                 decode_subblock_from_smem_swiz<T, kBN>(sB[0], s_raw, n0, N, 0, tid);
                 __syncthreads();
@@ -528,11 +682,11 @@ static __global__ void moe_hmma_sm70_kernel(
 #endif
 }
 
-// Fused gate + up + SwiGLU (+ optional direct ping-pong FP16 output) for IQ4_XS MUL_MAT_ID.
-// BM=64, BN=64 (gate) + 64 (up), 8 warps, 43.3 KB SMEM -> 2 CTAs/SM = 16 warps/SM, 1 barrier/ib!
-template <bool WRITE_F16>
+// Fused gate + up + SwiGLU (+ optional direct ping-pong FP16 output) for IQ4_XS / IQ3_S / IQ3_XXS / Q4_K MUL_MAT_ID.
+// BM=64, BN=64 (gate) + 64 (up), 8 warps, 37.6-45.3 KB SMEM -> 2 CTAs/SM = 16 warps/SM, 1 barrier/ib!
+template <ggml_type T, bool WRITE_F16>
 __launch_bounds__(256, 2)
-static __global__ void moe_hmma_sm70_gated_iq4_xs_kernel(
+static __global__ void moe_hmma_sm70_gated_kernel(
         const char    * __restrict__ gate_base,
         const char    * __restrict__ up_base,
         const half    * __restrict__ A_f16,
@@ -562,9 +716,9 @@ static __global__ void moe_hmma_sm70_gated_iq4_xs_kernel(
     const int m_tile = col_high - col_low;
     const int n0     = (int) blockIdx.x * kBNG;
 
-    // SMEM: 2*9,216 (s_raw_g/u) + 8,192 (sA[2]) + 2*8,192 (sB_g/u[2]) + 256 (s_src_row) = 43,264 B < 48 KB -> 2 CTAs/SM!
-    __shared__ raw_sb_storage<GGML_TYPE_IQ4_XS, kBNG> s_raw_g;
-    __shared__ raw_sb_storage<GGML_TYPE_IQ4_XS, kBNG> s_raw_u;
+    // SMEM: 2*s_raw (12.8-20.5 KB) + 8.2 KB (sA[2]) + 16.4 KB (sB_g/u[2]) + 0.25 KB (s_src_row) <= 45.3 KB < 48 KB -> 2 CTAs/SM!
+    __shared__ raw_sb_storage<T, kBNG> s_raw_g;
+    __shared__ raw_sb_storage<T, kBNG> s_raw_u;
     __shared__ half    sA[2][kBM][kStride];
     __shared__ half    sB_g[2][kBNG][kStride];
     __shared__ half    sB_u[2][kBNG][kStride];
@@ -608,17 +762,17 @@ static __global__ void moe_hmma_sm70_gated_iq4_xs_kernel(
 
     // Prologue: load sb=0 raw (gate + up) + A(0) -> decode ib=0 into stage 0
     if (tid < 128) {
-        load_raw_superblocks<GGML_TYPE_IQ4_XS, kBNG, 128>(s_raw_g, wg_exp, sg01_bytes, n0, N, 0, tid);
+        load_raw_superblocks<T, kBNG, 128>(s_raw_g, wg_exp, sg01_bytes, n0, N, 0, tid);
     } else {
-        load_raw_superblocks<GGML_TYPE_IQ4_XS, kBNG, 128>(s_raw_u, wu_exp, su01_bytes, n0, N, 0, tid - 128);
+        load_raw_superblocks<T, kBNG, 128>(s_raw_u, wu_exp, su01_bytes, n0, N, 0, tid - 128);
     }
     uint4 a_pf = (a_row_off >= 0) ? *reinterpret_cast<const uint4 *>(A_f16 + a_row_off) : make_uint4(0u, 0u, 0u, 0u);
     *reinterpret_cast<uint4 *>(&sA[0][r_a][c_a_swiz]) = a_pf;
     __syncthreads();
     if (tid < 128) {
-        decode_subblock_from_smem_swiz<GGML_TYPE_IQ4_XS, kBNG>(sB_g[0], s_raw_g, n0, N, 0, tid);
+        decode_subblock_from_smem_swiz<T, kBNG>(sB_g[0], s_raw_g, n0, N, 0, tid);
     } else {
-        decode_subblock_from_smem_swiz<GGML_TYPE_IQ4_XS, kBNG>(sB_u[0], s_raw_u, n0, N, 0, tid - 128);
+        decode_subblock_from_smem_swiz<T, kBNG>(sB_u[0], s_raw_u, n0, N, 0, tid - 128);
     }
     __syncthreads();
 
@@ -677,23 +831,23 @@ static __global__ void moe_hmma_sm70_gated_iq4_xs_kernel(
             if (ib < 7) {
                 *reinterpret_cast<uint4 *>(&sA[nxt][r_a][c_a_swiz]) = a_pf;
                 if (tid < 128) {
-                    decode_subblock_from_smem_swiz<GGML_TYPE_IQ4_XS, kBNG>(sB_g[nxt], s_raw_g, n0, N, ib + 1, tid);
+                    decode_subblock_from_smem_swiz<T, kBNG>(sB_g[nxt], s_raw_g, n0, N, ib + 1, tid);
                 } else {
-                    decode_subblock_from_smem_swiz<GGML_TYPE_IQ4_XS, kBNG>(sB_u[nxt], s_raw_u, n0, N, ib + 1, tid - 128);
+                    decode_subblock_from_smem_swiz<T, kBNG>(sB_u[nxt], s_raw_u, n0, N, ib + 1, tid - 128);
                 }
                 __syncthreads();
             } else if (sb + 1 < n_sb) {
                 *reinterpret_cast<uint4 *>(&sA[0][r_a][c_a_swiz]) = a_pf;
                 if (tid < 128) {
-                    load_raw_superblocks<GGML_TYPE_IQ4_XS, kBNG, 128>(s_raw_g, wg_exp, sg01_bytes, n0, N, sb + 1, tid);
+                    load_raw_superblocks<T, kBNG, 128>(s_raw_g, wg_exp, sg01_bytes, n0, N, sb + 1, tid);
                 } else {
-                    load_raw_superblocks<GGML_TYPE_IQ4_XS, kBNG, 128>(s_raw_u, wu_exp, su01_bytes, n0, N, sb + 1, tid - 128);
+                    load_raw_superblocks<T, kBNG, 128>(s_raw_u, wu_exp, su01_bytes, n0, N, sb + 1, tid - 128);
                 }
                 __syncthreads();
                 if (tid < 128) {
-                    decode_subblock_from_smem_swiz<GGML_TYPE_IQ4_XS, kBNG>(sB_g[0], s_raw_g, n0, N, 0, tid);
+                    decode_subblock_from_smem_swiz<T, kBNG>(sB_g[0], s_raw_g, n0, N, 0, tid);
                 } else {
-                    decode_subblock_from_smem_swiz<GGML_TYPE_IQ4_XS, kBNG>(sB_u[0], s_raw_u, n0, N, 0, tid - 128);
+                    decode_subblock_from_smem_swiz<T, kBNG>(sB_u[0], s_raw_u, n0, N, 0, tid - 128);
                 }
                 __syncthreads();
             }
@@ -865,7 +1019,14 @@ bool ggml_cuda_moe_hmma_sm70(
     if (!ids || ids->type != GGML_TYPE_I32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
-    if (src0->type != GGML_TYPE_IQ4_XS && src0->type != GGML_TYPE_Q4_K) {
+    static const bool moe_hmma_ext = [] {
+        const char * e = getenv("LLAMA_SM70_MOE_HMMA_EXT");
+        return e && e[0] == '1';
+    }();
+    const bool is_base_t = (src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_Q4_K);
+    const bool is_ext_t  = moe_hmma_ext &&
+        (src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ4_NL);
+    if (!is_base_t && !is_ext_t) {
         return false;
     }
     if (ggml_get_src_scale(dst, 0) != nullptr) {
@@ -883,7 +1044,8 @@ bool ggml_cuda_moe_hmma_sm70(
         src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) {
         return false;
     }
-    if (K < 256 || (K & 255) != 0 || N <= 0 || n_expert_used <= 0) {
+    const bool k_ok = (src0->type == GGML_TYPE_IQ4_NL) ? (K >= 64 && (K & 63) == 0) : (K >= 256 && (K & 255) == 0);
+    if (!k_ok || N <= 0 || n_expert_used <= 0) {
         return false;
     }
     if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != sizeof(float) ||
@@ -893,7 +1055,8 @@ bool ggml_cuda_moe_hmma_sm70(
     if (!ggml_is_contiguous(src1) || (src1->nb[2] % src1->nb[1]) != 0 || (dst->nb[2] % dst->nb[1]) != 0) {
         return false;
     }
-    const size_t align_mask = (src0->type == GGML_TYPE_Q4_K) ? 15u : 7u;
+    const size_t align_mask = (src0->type == GGML_TYPE_Q4_K) ? 15u :
+                              (src0->type == GGML_TYPE_IQ4_XS) ? 7u : 1u;
     if ((((uintptr_t) src0->data) & align_mask) != 0 ||
         (src0->nb[1] & align_mask) != 0 ||
         (src0->nb[2] & align_mask) != 0) {
@@ -943,8 +1106,23 @@ bool ggml_cuda_moe_hmma_sm70(
             (const char *) src0->data, A_f16, ids_src1.get(), ids_dst.get(), tile_spec.get(),
             (float *) dst->data, (int) K, (int) N, (int) n_expert_used,
             (int64_t) src0->nb[1], (int64_t) src0->nb[2], s1, s2);
-    } else {
+    } else if (src0->type == GGML_TYPE_Q4_K) {
         moe_hmma_sm70::moe_hmma_sm70_kernel<GGML_TYPE_Q4_K><<<grid, 256, 0, stream>>>(
+            (const char *) src0->data, A_f16, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+            (float *) dst->data, (int) K, (int) N, (int) n_expert_used,
+            (int64_t) src0->nb[1], (int64_t) src0->nb[2], s1, s2);
+    } else if (src0->type == GGML_TYPE_IQ3_S) {
+        moe_hmma_sm70::moe_hmma_sm70_kernel<GGML_TYPE_IQ3_S><<<grid, 256, 0, stream>>>(
+            (const char *) src0->data, A_f16, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+            (float *) dst->data, (int) K, (int) N, (int) n_expert_used,
+            (int64_t) src0->nb[1], (int64_t) src0->nb[2], s1, s2);
+    } else if (src0->type == GGML_TYPE_IQ4_NL) {
+        moe_hmma_sm70::moe_hmma_sm70_kernel<GGML_TYPE_IQ4_NL><<<grid, 256, 0, stream>>>(
+            (const char *) src0->data, A_f16, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+            (float *) dst->data, (int) K, (int) N, (int) n_expert_used,
+            (int64_t) src0->nb[1], (int64_t) src0->nb[2], s1, s2);
+    } else {
+        moe_hmma_sm70::moe_hmma_sm70_kernel<GGML_TYPE_IQ3_XXS><<<grid, 256, 0, stream>>>(
             (const char *) src0->data, A_f16, ids_src1.get(), ids_dst.get(), tile_spec.get(),
             (float *) dst->data, (int) K, (int) N, (int) n_expert_used,
             (int64_t) src0->nb[1], (int64_t) src0->nb[2], s1, s2);
@@ -981,7 +1159,16 @@ bool ggml_cuda_moe_hmma_sm70_gated(
     if (!gate_w || !up_w || !src1 || !ids || !dst) {
         return false;
     }
-    if (gate_w->type != GGML_TYPE_IQ4_XS || up_w->type != GGML_TYPE_IQ4_XS ||
+    static const bool moe_hmma_ext = [] {
+        const char * e = getenv("LLAMA_SM70_MOE_HMMA_EXT");
+        return e && e[0] == '1';
+    }();
+    const bool type_ok = (gate_w->type == up_w->type) &&
+        (gate_w->type == GGML_TYPE_IQ4_XS ||
+         (moe_hmma_ext && (gate_w->type == GGML_TYPE_IQ3_S ||
+                           gate_w->type == GGML_TYPE_IQ3_XXS ||
+                           gate_w->type == GGML_TYPE_Q4_K)));
+    if (!type_ok ||
         src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
@@ -1003,15 +1190,17 @@ bool ggml_cuda_moe_hmma_sm70_gated(
     if (K < 256 || (K & 255) != 0 || N <= 0 || n_expert_used <= 0) {
         return false;
     }
-    if (gate_w->nb[0] != sizeof(block_iq4_xs) || up_w->nb[0] != sizeof(block_iq4_xs) ||
+    if (gate_w->nb[0] != ggml_type_size(gate_w->type) || up_w->nb[0] != ggml_type_size(up_w->type) ||
         src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || ids->nb[0] != sizeof(int32_t)) {
         return false;
     }
     if (!ggml_is_contiguous(src1) || (src1->nb[2] % src1->nb[1]) != 0 || (dst->nb[2] % dst->nb[1]) != 0) {
         return false;
     }
-    if ((((uintptr_t) gate_w->data) & 7u) != 0 || (gate_w->nb[1] & 7u) != 0 || (gate_w->nb[2] & 7u) != 0 ||
-        (((uintptr_t) up_w->data)   & 7u) != 0 || (up_w->nb[1]   & 7u) != 0 || (up_w->nb[2]   & 7u) != 0) {
+    const size_t align_mask = (gate_w->type == GGML_TYPE_Q4_K) ? 15u :
+                              (gate_w->type == GGML_TYPE_IQ4_XS) ? 7u : 1u;
+    if ((((uintptr_t) gate_w->data) & align_mask) != 0 || (gate_w->nb[1] & align_mask) != 0 || (gate_w->nb[2] & align_mask) != 0 ||
+        (((uintptr_t) up_w->data)   & align_mask) != 0 || (up_w->nb[1]   & align_mask) != 0 || (up_w->nb[2]   & align_mask) != 0) {
         return false;
     }
     if (N >= 2 && ((((uintptr_t) dst->data) & 7u) != 0 || (dst->nb[1] & 7u) != 0 || (dst->nb[2] & 7u) != 0)) {
@@ -1059,32 +1248,49 @@ bool ggml_cuda_moe_hmma_sm70_gated(
     const bool write_f16 = ctx.curr_stream_no == 0 && ctx.f16_act_buf != nullptr &&
                            ggml_is_contiguous(dst) && f16_bytes <= half_cap;
 
+    auto launch_gated = [&](auto type_tag, half * dst_f16) {
+        constexpr ggml_type TT = decltype(type_tag)::value;
+        if (dst_f16 != nullptr) {
+            moe_hmma_sm70::moe_hmma_sm70_gated_kernel<TT, true><<<grid, 256, 0, stream>>>(
+                (const char *) gate_w->data, (const char *) up_w->data, A_f16,
+                ids_src1.get(), ids_dst.get(), tile_spec.get(),
+                (float *) dst->data, dst_f16,
+                (int) K, (int) N, (int) n_expert_used,
+                (int64_t) gate_w->nb[1], (int64_t) gate_w->nb[2],
+                (int64_t) up_w->nb[1], (int64_t) up_w->nb[2], s1, s2);
+        } else {
+            moe_hmma_sm70::moe_hmma_sm70_gated_kernel<TT, false><<<grid, 256, 0, stream>>>(
+                (const char *) gate_w->data, (const char *) up_w->data, A_f16,
+                ids_src1.get(), ids_dst.get(), tile_spec.get(),
+                (float *) dst->data, nullptr,
+                (int) K, (int) N, (int) n_expert_used,
+                (int64_t) gate_w->nb[1], (int64_t) gate_w->nb[2],
+                (int64_t) up_w->nb[1], (int64_t) up_w->nb[2], s1, s2);
+        }
+    };
+
+    half * dst_f16 = nullptr;
+    int out_slot = 0;
     if (write_f16) {
-        const int out_slot = (used_slot == 0) ? 1 : 0;
-        half * dst_f16 = (out_slot == 0)
+        out_slot = (used_slot == 0) ? 1 : 0;
+        dst_f16 = (out_slot == 0)
             ? (half *) ctx.f16_act_buf
             : (half *) ((uint8_t *) ctx.f16_act_buf + half_cap);
-        moe_hmma_sm70::moe_hmma_sm70_gated_iq4_xs_kernel<true><<<grid, 256, 0, stream>>>(
-            (const char *) gate_w->data, (const char *) up_w->data, A_f16,
-            ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            (float *) dst->data, dst_f16,
-            (int) K, (int) N, (int) n_expert_used,
-            (int64_t) gate_w->nb[1], (int64_t) gate_w->nb[2],
-            (int64_t) up_w->nb[1], (int64_t) up_w->nb[2], s1, s2);
-        CUDA_CHECK(cudaGetLastError());
+    }
+    switch (gate_w->type) {
+        case GGML_TYPE_IQ4_XS:  launch_gated(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{},  dst_f16); break;
+        case GGML_TYPE_IQ3_S:   launch_gated(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{},   dst_f16); break;
+        case GGML_TYPE_IQ3_XXS: launch_gated(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{}, dst_f16); break;
+        case GGML_TYPE_Q4_K:    launch_gated(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{},    dst_f16); break;
+        default: return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    if (write_f16) {
         ctx.f16_act_src       = dst->data;
         ctx.f16_act_src_bytes = (size_t) ne_out * sizeof(float);
         ctx.f16_act_ne        = (out_slot == 0) ? ne_out : -ne_out;
         ctx.f16_act_gen++;
     } else {
-        moe_hmma_sm70::moe_hmma_sm70_gated_iq4_xs_kernel<false><<<grid, 256, 0, stream>>>(
-            (const char *) gate_w->data, (const char *) up_w->data, A_f16,
-            ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            (float *) dst->data, nullptr,
-            (int) K, (int) N, (int) n_expert_used,
-            (int64_t) gate_w->nb[1], (int64_t) gate_w->nb[2],
-            (int64_t) up_w->nb[1], (int64_t) up_w->nb[2], s1, s2);
-        CUDA_CHECK(cudaGetLastError());
         ctx.f16_act_invalidate_if_overlap(dst->data, ggml_nbytes(dst));
     }
     return true;

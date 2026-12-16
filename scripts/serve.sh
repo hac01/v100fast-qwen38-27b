@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# Launch Qwen3.8-27B (+ DSpine) or Qwen4-35B-A3B (+ MTP) on Tesla V100-PCIE-32GB
-# with all verified Volta sm_70 optimizations.
+# Launch Qwen3.8-27B (+ DSpine), Qwen4-35B-A3B (+ MTP) or Qwen3.8/Qwen4-Flash-Next on one or more
+# Tesla V100s with all verified Volta sm_70 optimizations.
+#
+# Several cards:  --gpus 3,2,1,0 --split-mode layer --tensor-split 8,8,8,17   (biggest card last)
+#                 --plan            fill those in from scripts/gpu_plan.py for the cards in this box
 set -euo pipefail
+ORIG_ARGS=("$@")
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -29,6 +33,15 @@ PORT="${PORT:-8080}"
 ALIAS="${ALIAS:-}"
 API_KEY_FILE="${API_KEY_FILE:-}"
 BACKGROUND=0
+GPUS="${GPUS:-}"
+SPLIT_MODE="${SPLIT_MODE:-}"
+TENSOR_SPLIT="${TENSOR_SPLIT:-}"
+DRAFT_DEVICE="${DRAFT_DEVICE:-}"
+N_CPU_MOE="${N_CPU_MOE:-}"
+TABLE_ON="${TABLE_ON:-}"
+LOOKUP="${LOOKUP:-0}"
+OPT_ALL="${V100FAST_OPT_ALL:-0}"
+PLAN=0
 LOG_FILE="${LOG_FILE:-$REPO_DIR/v100fast-server.log}"
 
 while [ $# -gt 0 ]; do
@@ -50,12 +63,48 @@ while [ $# -gt 0 ]; do
     --alias)         ALIAS="$2"; shift 2 ;;
     --api-key-file)  API_KEY_FILE="$2"; shift 2 ;;
     --power-limit)   PL="$2"; shift 2 ;;
+    --gpus)          GPUS="$2"; shift 2 ;;
+    --split-mode)    SPLIT_MODE="$2"; shift 2 ;;
+    --tensor-split)  TENSOR_SPLIT="$2"; shift 2 ;;
+    --draft-device)  DRAFT_DEVICE="$2"; shift 2 ;;
+    --plan)          PLAN=1; shift ;;
+    --n-cpu-moe)     N_CPU_MOE="$2"; shift 2 ;;
+    --table-on)      TABLE_ON="$2"; shift 2 ;;
+    --lookup)        LOOKUP=1; shift ;;
+    --opt-all)       OPT_ALL=1; shift ;;
     -h|--help)
-      echo "Usage: $0 [--profile qwen38|qwen4] [--stock] [--background] [--host 127.0.0.1] [--port 8080] [--ctx N] [--ub N] [--draft-ub N] [--kv-type f16|q8_0] [--model-path FILE] [--draft-path FILE|none] [--cache-ram MB]"
+      echo "Usage: $0 [--profile qwen38|qwen4|flashnext|deepseek41] [--stock] [--opt-all] [--background] [--host 127.0.0.1] [--port 8080] [--ctx N] [--ub N] [--draft-ub N] [--kv-type f16|q8_0] [--model-path FILE] [--draft-path FILE|none] [--cache-ram MB] [--power-limit W]"
+      echo "       multi-GPU: [--gpus 3,2,1,0] [--split-mode layer|tensor] [--tensor-split 8,8,8,17] [--draft-device CUDA3] [--plan]"
+      echo "       offload:   [--n-cpu-moe N] (experts of the first N layers in RAM) [--table-on ram|nvme] (n-gram / PLE / Engram table)"
+      echo "       drafting:  [--lookup] also draft from the prompt (n-gram lookup) before MTP; lossless, helps code/agent edits"
+      echo "       kernels:   [--opt-all] enable all opt-in Flash-Next / DeepSeek-V4.1 Volta kernels (run scripts/verify.sh --profile qwen4 first)"
       exit 0 ;;
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
+
+if [ "$PLAN" -eq 1 ]; then
+  PLAN_ARGS=(--format flags --gpus auto --power-limit "${PL:-0}")
+  [ -n "$CTX" ] && PLAN_ARGS+=(--ctx "$CTX")
+  [ -n "$KV_TYPE" ] && PLAN_ARGS+=(--kv-type "$KV_TYPE")
+  if [ -n "$MODEL_FILE" ]; then
+    MP="$MODEL_FILE"; [ -f "$MP" ] || MP="$REPO_DIR/models/$MODEL_FILE"
+    PLAN_ARGS+=(--gguf "$MP")
+  else
+    case "$PROFILE" in
+      qwen4)      PLAN_ARGS+=(--model qwen4-35b-a3b) ;;
+      qwen38)     PLAN_ARGS+=(--model qwen38-27b) ;;
+      deepseek41) PLAN_ARGS+=(--model deepseek-v4.1-flash) ;;
+      *) echo "--plan with --profile $PROFILE needs --model-path" >&2; exit 1 ;;
+    esac
+  fi
+  PLANNED=$(python3 "$SCRIPT_DIR/gpu_plan.py" "${PLAN_ARGS[@]}") || exit 1
+  REST=()
+  for a in "${ORIG_ARGS[@]}"; do [ "$a" = "--plan" ] || REST+=("$a"); done
+  echo "[plan] $PLANNED"
+  # shellcheck disable=SC2086
+  exec "$0" $PLANNED "${REST[@]}"
+fi
 
 case "$PROFILE" in
   qwen38)
@@ -78,11 +127,40 @@ case "$PROFILE" in
     KV_TYPE="${KV_TYPE:-f16}"
     ENGINE_SUBDIR=$([ "$STOCK" -eq 1 ] && echo "engine-qwen4-stock" || echo "engine-qwen4")
     ;;
+  flashnext)
+    # Qwen3.8-Flash-Next (and Qwen4-Flash-Next if it keeps the same qwen4exp architecture): 125B-A6B,
+    # 48 layers, 512 experts (10 + 1 shared), a ~29 GB n-gram table kept in host RAM. Default 256K f16 KV
+    # (strictly lossless); plan it with scripts/gpu_plan.py and pass --opt-all after verify.sh passes.
+    [ -n "$MODEL_FILE" ] || { echo "--profile flashnext needs --model-path (first .gguf shard)" >&2; exit 1; }
+    DRAFT_FILE="${DRAFT_FILE:-none}"
+    CTX="${CTX:-262144}"
+    CRAM="${CRAM:-4096}"
+    NMAX="${NMAX:-3}"
+    ALIAS="${ALIAS:-qwen3.8-flash-next}"
+    KV_TYPE="${KV_TYPE:-f16}"
+    TABLE_ON="${TABLE_ON:-ram}"
+    ENGINE_SUBDIR=$([ "$STOCK" -eq 1 ] && echo "engine-qwen4-stock" || echo "engine-qwen4")
+    ;;
+  deepseek41)
+    # DeepSeek-V4.1-Flash-1214 (Dec 14 2026): 40 layers, hidden=5120, 384 experts (6 + 1 shared), 32-head
+    # Lightning Indexer, DSpark block_size=5 drafter, 110.6 GB Engram table streamed from NVMe.
+    # Default 256K f16 KV (strictly lossless); pass --opt-all after verify.sh passes.
+    [ -n "$MODEL_FILE" ] || { echo "--profile deepseek41 needs --model-path (first .gguf shard)" >&2; exit 1; }
+    DRAFT_FILE="${DRAFT_FILE:-none}"
+    CTX="${CTX:-262144}"
+    CRAM="${CRAM:-4096}"
+    NMAX="${NMAX:-5}"
+    ALIAS="${ALIAS:-deepseek-v4.1-flash}"
+    KV_TYPE="${KV_TYPE:-f16}"
+    TABLE_ON="${TABLE_ON:-nvme}"
+    ENGINE_SUBDIR=$([ "$STOCK" -eq 1 ] && echo "engine-qwen4-stock" || echo "engine-qwen4")
+    ;;
   *)
-    echo "Unknown --profile '$PROFILE' (expected: qwen38, qwen4)" >&2
+    echo "Unknown --profile '$PROFILE' (expected: qwen38, qwen4, flashnext, deepseek41)" >&2
     exit 1
     ;;
 esac
+TABLE_ON="${TABLE_ON:-ram}"
 
 BIN="${BIN_OVERRIDE:-$REPO_DIR/$ENGINE_SUBDIR/build/bin/llama-server}"
 [ -x "$BIN" ] || { echo "Missing $BIN — run scripts/build.sh --profile $PROFILE first." >&2; exit 1; }
@@ -96,17 +174,37 @@ if [ -n "$DRAFT_FILE" ] && [ "$DRAFT_FILE" != "none" ]; then
   DRAFT_PATH="$DRAFT_FILE"
   [ -f "$DRAFT_PATH" ] || DRAFT_PATH="$REPO_DIR/models/$DRAFT_FILE"
   if [ -f "$DRAFT_PATH" ]; then
-    if [ "$PROFILE" = "qwen4" ]; then
+    if [ "$PROFILE" = "qwen4" ] || [ "$PROFILE" = "flashnext" ]; then
       if [ -z "$DRAFT_UB" ] && [ "${CTX:-0}" -ge 262144 ]; then
         DRAFT_UB=128
       fi
+      SPEC_TYPE="draft-mtp"
+      # --lookup: try a prompt n-gram match first (long verbatim continuations: code edits, quoting the context),
+      # fall back to the MTP head. Every drafted token is checked by the target, so the output is unchanged.
+      [ "$LOOKUP" -eq 1 ] && SPEC_TYPE="ngram-mod,draft-mtp"
       DRAFT_ARGS=(
         -md "$DRAFT_PATH"
-        --spec-type draft-mtp
+        --spec-type "$SPEC_TYPE"
         --spec-draft-n-max "$NMAX"
         --spec-draft-ngl 999
         --spec-draft-type-k "$KV_TYPE"
         --spec-draft-type-v "$KV_TYPE"
+      )
+      if [ -n "$DRAFT_UB" ]; then
+        DRAFT_ARGS+=(--spec-draft-n-ubatch "$DRAFT_UB")
+      fi
+    elif [ "$PROFILE" = "deepseek41" ]; then
+      # DeepSeek-V4.1-Flash-1214 native DSpark drafter (dspark_block_size=5, Markov head).
+      SPEC_TYPE="draft-dspark"
+      [ "$LOOKUP" -eq 1 ] && SPEC_TYPE="ngram-mod,draft-dspark"
+      DRAFT_ARGS=(
+        -md "$DRAFT_PATH"
+        --spec-type "$SPEC_TYPE"
+        --spec-draft-n-max "$NMAX"
+        --spec-draft-ngl 999
+        --spec-draft-type-k "$KV_TYPE"
+        --spec-draft-type-v "$KV_TYPE"
+        --spec-draft-sampling probabilistic
       )
       if [ -n "$DRAFT_UB" ]; then
         DRAFT_ARGS+=(--spec-draft-n-ubatch "$DRAFT_UB")
@@ -126,17 +224,50 @@ if [ -n "$DRAFT_FILE" ] && [ "$DRAFT_FILE" != "none" ]; then
     echo "[warn] Drafter not found at $DRAFT_PATH; launching without speculative drafting." >&2
   fi
 fi
+# No drafter model (Flash-Next without an MTP file, or --draft-path none): prompt lookup still works on its own.
+if [ "$LOOKUP" -eq 1 ] && [ "${#DRAFT_ARGS[@]}" -eq 0 ] && [ "$PROFILE" != "qwen38" ]; then
+  DRAFT_ARGS=(--spec-type ngram-mod)
+fi
 
-# Apply optional V100 power cap (recommended 220 W on PCIe passively cooled cards)
+# Several cards: number them the way nvidia-smi does, in the order given (llama.cpp puts the
+# output head on the last one, so list the biggest card last).
+[[ "$TABLE_ON" =~ ^(ram|nvme)$ ]] || { echo "--table-on: ram or nvme" >&2; exit 1; }
+if [ -n "$GPUS" ]; then
+  [[ "$GPUS" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "--gpus takes nvidia-smi indices, e.g. 3,2,1,0" >&2; exit 1; }
+  export CUDA_DEVICE_ORDER=PCI_BUS_ID
+  export CUDA_VISIBLE_DEVICES="$GPUS"
+fi
+
+# Apply optional V100 power cap (recommended 220 W on PCIe passively cooled cards; 150 W rigs work,
+# prefill loses more than decode). Only the selected cards are touched.
 if [ "${PL:-0}" -gt 0 ] && command -v nvidia-smi >/dev/null 2>&1; then
   if sudo -n nvidia-smi -pm 1 >/dev/null 2>&1; then
-    sudo -n nvidia-smi -pl "$PL" >/dev/null 2>&1 || true
+    if [ -n "$GPUS" ]; then
+      IFS=',' read -r -a PL_IDS <<< "$GPUS"
+      for i in "${PL_IDS[@]}"; do sudo -n nvidia-smi -i "$i" -pl "$PL" >/dev/null 2>&1 || true; done
+    else
+      sudo -n nvidia-smi -pl "$PL" >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
+# Tensor parallelism (-sm tensor) runs every layer on every card through llama.cpp's meta backend.
+# The v100fast graph fusions were verified on whole layers on one card; until a parity run
+# (scripts/parity.py) passes on the split, start with them off. LLAMA_SM70_TP_SAFE=0 keeps them on;
+# any flag you set yourself wins.
+if [ "$SPLIT_MODE" = "tensor" ] && [ "${LLAMA_SM70_TP_SAFE:-1}" != "0" ]; then
+  for v in LLAMA_SM70_FUSED_TOPK_SPARSE_FA LLAMA_SM70_FUSED_INDEXER_GATHER LLAMA_SM70_FUSED_ROUTER_TOPK \
+           LLAMA_SM70_FUSED_ROUTER_TOPK_512 LLAMA_SM70_FAST_TOPK_384 \
+           LLAMA_SM70_FUSED_ADD_RMS LLAMA_SM70_DUAL_NORM_SCALE LLAMA_SM70_HC_VEC4 LLAMA_SM70_HC_UP_HMMA LLAMA_SM70_HC_UP_EXT LLAMA_SM70_GDN_PREP \
+           LLAMA_SM70_PF_ACT_CACHE LLAMA_SM70_GATED_F16_OUT LLAMA_SM70_GPU_KPOOL; do
+    export "$v=${!v:-0}"
+  done
+  echo "[tensor split] v100fast graph fusions off until parity is checked (LLAMA_SM70_TP_SAFE=0 to keep them)" >&2
+fi
+
 if [ "$STOCK" -eq 0 ]; then
-  if [ "$PROFILE" = "qwen4" ]; then
-    # Qwen4 Volta sm_70 optimization flags (all strictly lossless; override any to 0 to disable)
+  if [ "$PROFILE" = "qwen4" ] || [ "$PROFILE" = "flashnext" ] || [ "$PROFILE" = "deepseek41" ]; then
+    # Qwen4-family Volta sm_70 optimization flags (all strictly lossless; override any to 0 to disable)
     export LLAMA_SM70_SPARSE_FA="${LLAMA_SM70_SPARSE_FA:-1}"
     export LLAMA_SM70_SPARSE_FA_MIN_KV="${LLAMA_SM70_SPARSE_FA_MIN_KV:-4096}"
     export LLAMA_SM70_SPARSE_FA_NCOLS1="${LLAMA_SM70_SPARSE_FA_NCOLS1:-4}"
@@ -148,6 +279,8 @@ if [ "$STOCK" -eq 0 ]; then
     export LLAMA_SM70_HC_VEC4="${LLAMA_SM70_HC_VEC4:-1}"
     export LLAMA_SM70_GDN_CHUNK="${LLAMA_SM70_GDN_CHUNK:-1}"
     export LLAMA_SM70_GDN_H32="${LLAMA_SM70_GDN_H32:-1}"
+    export LLAMA_SM70_GDN_H48="${LLAMA_SM70_GDN_H48:-1}"
+    export LLAMA_SM70_GDN_REPLAY="${LLAMA_SM70_GDN_REPLAY:-1}"
     export LLAMA_SM70_DIRECT_SSM_CONV="${LLAMA_SM70_DIRECT_SSM_CONV:-1}"
     export LLAMA_SM70_DIRECT_SSM_PREFILL="${LLAMA_SM70_DIRECT_SSM_PREFILL:-1}"
     export LLAMA_SM70_FUSED_ADD_RMS="${LLAMA_SM70_FUSED_ADD_RMS:-1}"
@@ -164,6 +297,10 @@ if [ "$STOCK" -eq 0 ]; then
     export LLAMA_SM70_SKINNY_GNT_3CTA="${LLAMA_SM70_SKINNY_GNT_3CTA:-1}"
     export LLAMA_SM70_SKINNY_WAVEFIX="${LLAMA_SM70_SKINNY_WAVEFIX:-1}"
     export LLAMA_SM70_SKINNY_N12288="${LLAMA_SM70_SKINNY_N12288:-1}"
+    if [ "$PROFILE" = "deepseek41" ]; then
+      # DeepSeek-V4.1-Flash-1214 hidden_size=5120 benefits from the 2-CTA N=5120 skinny GEMV path.
+      export LLAMA_SM70_SKINNY_N5120_2CTA="${LLAMA_SM70_SKINNY_N5120_2CTA:-1}"
+    fi
     export LLAMA_SM70_Q8_LM_HEAD="${LLAMA_SM70_Q8_LM_HEAD:-1}"
     export LLAMA_SM70_Q8_SMALL_N64="${LLAMA_SM70_Q8_SMALL_N64:-1}"
     export LLAMA_SM70_Q8_SPLITK_CTA="${LLAMA_SM70_Q8_SPLITK_CTA:-1}"
@@ -182,10 +319,36 @@ if [ "$STOCK" -eq 0 ]; then
     export LLAMA_SM70_FAST_Q8_LMHEAD="${LLAMA_SM70_FAST_Q8_LMHEAD:-1}"
     export LLAMA_SM70_FAST_TOPK_DECODE="${LLAMA_SM70_FAST_TOPK_DECODE:-1}"
     export LLAMA_SM70_INDEXER_DECODE_HMMA="${LLAMA_SM70_INDEXER_DECODE_HMMA:-1}"
-    export LLAMA_SM70_PLE_PRELOAD="${LLAMA_SM70_PLE_PRELOAD:-1}"
+    # --table-on nvme: leave the n-gram / PLE table on disk and read rows on demand (lazy mode) instead of
+    # preloading it into RAM. Fine for Flash-Next's single n-gram lookup; per-layer PLE costs ~48 faults/step.
+    if [ "$TABLE_ON" = "nvme" ]; then
+      export LLAMA_SM70_PLE_PRELOAD="${LLAMA_SM70_PLE_PRELOAD:-0}"
+    else
+      export LLAMA_SM70_PLE_PRELOAD="${LLAMA_SM70_PLE_PRELOAD:-1}"
+    fi
     export LLAMA_SM70_GPU_KPOOL="${LLAMA_SM70_GPU_KPOOL:-1}"
     export LLAMA_SM70_SKINNY_80SM="${LLAMA_SM70_SKINNY_80SM:-1}"
     export LLAMA_SM70_FUSED_ROUTER_TOPK="${LLAMA_SM70_FUSED_ROUTER_TOPK:-1}"
+    # Opt-in Volta sm_70 kernels for Flash-Next (512E/top-10, GQA=12, IQ3_S/IQ3_XXS/IQ2_XS) and
+    # DeepSeek-V4.1 (384E/top-6, multi-head Lightning Indexer, host Engram gather). Pass --opt-all
+    # (or export individual vars=1) after scripts/verify.sh --profile qwen4 passes on your V100s.
+    OPT_DEF=$([ "$OPT_ALL" -eq 1 ] && echo "1" || echo "0")
+    export LLAMA_SM70_MOE_REDUCE_ANYK="${LLAMA_SM70_MOE_REDUCE_ANYK:-$OPT_DEF}"
+    export LLAMA_SM70_FAST_TOPK_512="${LLAMA_SM70_FAST_TOPK_512:-$OPT_DEF}"
+    export LLAMA_SM70_FUSED_ROUTER_TOPK_512="${LLAMA_SM70_FUSED_ROUTER_TOPK_512:-$OPT_DEF}"
+    export LLAMA_SM70_FAST_TOPK_384="${LLAMA_SM70_FAST_TOPK_384:-$OPT_DEF}"
+    export LLAMA_SM70_QSA_FA_ANY_GQA="${LLAMA_SM70_QSA_FA_ANY_GQA:-$OPT_DEF}"
+    export LLAMA_SM70_MOE_DEDUP_EXT="${LLAMA_SM70_MOE_DEDUP_EXT:-$OPT_DEF}"
+    export LLAMA_SM70_MOE_HMMA_EXT="${LLAMA_SM70_MOE_HMMA_EXT:-$OPT_DEF}"
+    export LLAMA_SM70_HC_UP_EXT="${LLAMA_SM70_HC_UP_EXT:-$OPT_DEF}"
+    export LLAMA_SM70_DUAL_NORM_SCALE="${LLAMA_SM70_DUAL_NORM_SCALE:-$OPT_DEF}"
+    export LLAMA_SM70_MMVF_VEC4_F16="${LLAMA_SM70_MMVF_VEC4_F16:-$OPT_DEF}"
+    export LLAMA_SM70_INDEXER_MULTIHEAD_HMMA="${LLAMA_SM70_INDEXER_MULTIHEAD_HMMA:-$OPT_DEF}"
+    export LLAMA_SM70_ENGRAM_HOST="${LLAMA_SM70_ENGRAM_HOST:-$OPT_DEF}"
+    export LLAMA_SM70_QSA_CHUNK_PREFILL="${LLAMA_SM70_QSA_CHUNK_PREFILL:-$OPT_DEF}"
+    export LLAMA_SM70_DSV41_FAST_CAND_MASK="${LLAMA_SM70_DSV41_FAST_CAND_MASK:-$OPT_DEF}"
+    # one k-pool copy per card with QSA layers on a layer split (no effect on one card)
+    export LLAMA_SM70_KPOOL_PEERS="${LLAMA_SM70_KPOOL_PEERS:-1}"
   else
     # Stage 9.1 Volta sm_70 flags for Qwen3.8-27B + DSpine
     export LLAMA_SM70_FA96="${LLAMA_SM70_FA96:-1}"
@@ -209,9 +372,23 @@ if [ "$STOCK" -eq 0 ]; then
 fi
 
 EXTRA_ARGS=()
-if [ "$PROFILE" = "qwen4" ]; then
-  # Keep the 11.52 GB per-layer token engram table lazy-mmap'd on CPU RAM (zero VRAM cost, 1 row/tok lookup)
-  EXTRA_ARGS+=(--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU -t "${THREADS:-4}")
+if [ "$PROFILE" = "qwen4" ] || [ "$PROFILE" = "flashnext" ] || [ "$PROFILE" = "deepseek41" ]; then
+  # Keep the n-gram / PLE / Engram token table lazy-mmap'd on CPU (zero VRAM cost, a few rows per token)
+  EXTRA_ARGS+=(--load-mode mmap --lazy-mode on -ot "per_layer_token_embd|ngram|engram=CPU" -t "${THREADS:-4}")
+fi
+if [ -n "$SPLIT_MODE" ]; then
+  [[ "$SPLIT_MODE" =~ ^(none|layer|row|tensor)$ ]] || { echo "--split-mode: none, layer, row or tensor" >&2; exit 1; }
+  EXTRA_ARGS+=(-sm "$SPLIT_MODE")
+fi
+if [ -n "$N_CPU_MOE" ]; then
+  [[ "$N_CPU_MOE" =~ ^[0-9]+$ ]] || { echo "--n-cpu-moe takes a layer count" >&2; exit 1; }
+  EXTRA_ARGS+=(-ncmoe "$N_CPU_MOE")
+fi
+if [ -n "$TENSOR_SPLIT" ]; then
+  EXTRA_ARGS+=(-ts "$TENSOR_SPLIT")
+fi
+if [ -n "$DRAFT_DEVICE" ] && [ "${#DRAFT_ARGS[@]}" -gt 0 ]; then
+  DRAFT_ARGS+=(-devd "$DRAFT_DEVICE")
 fi
 if [ -n "$API_KEY_FILE" ]; then
   EXTRA_ARGS+=(--api-key-file "$API_KEY_FILE")

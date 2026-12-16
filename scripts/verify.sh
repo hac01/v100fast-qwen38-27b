@@ -104,6 +104,33 @@ if [ "$PROFILE" = "qwen4" ]; then
 
   echo ""
   echo "ALL QWEN4 VOLTA (sm_70) KERNEL VERIFICATION GATES PASSED!"
+
+  # Opt-in kernels for Flash-Next & DeepSeek-V4.1 shapes (multi-GPU branch). Not part of the 19 verified
+  # Qwen4 gates; pass --opt-all to serve.sh only after these gates pass on your V100s.
+  if [ "${VERIFY_FLASHNEXT:-1}" != "0" ]; then
+    echo ""
+    echo "=== extra 1/6: TOPK_MOE incl. 512E/top-10 & 384E/top-6 (FAST_TOPK_512 + FAST_TOPK_384) ==="
+    LLAMA_SM70_FAST_TOPK=1 LLAMA_SM70_FAST_TOPK_512=1 LLAMA_SM70_FAST_TOPK_384=1 \
+      "$TBO" test -b CUDA0 -o TOPK_MOE | tail -n 5
+    echo "=== extra 2/6: ROUTER_TOPK fused GEMV+top-k 256/512/384 (FUSED_ROUTER_TOPK_512 + FAST_TOPK_384) ==="
+    LLAMA_SM70_FUSED_ROUTER_TOPK=1 LLAMA_SM70_FUSED_ROUTER_TOPK_512=1 LLAMA_SM70_FAST_TOPK_384=1 \
+      "$TBO" test -b CUDA0 -o ROUTER_TOPK | tail -n 5
+    echo "=== extra 3/6: QSA sparse attention, fused, gqa 8/12/16 (QSA_FA_ANY_GQA) ==="
+    LLAMA_SM70_QSA_FA=1 LLAMA_SM70_QSA_FA_1Q=1 LLAMA_SM70_FUSED_TOPK_SPARSE_FA=1 LLAMA_SM70_QSA_FA_ANY_GQA=1 \
+      "$TBO" test -b CUDA0 -o QSA_SPARSE_FA | tail -n 5
+    echo "=== extra 4/6: MUL_MAT_ID IQ3_S/IQ3_XXS/IQ2_XS/IQ2_XXS/Q2_K/IQ4_NL/IQ4_XS/Q4_K (MOE_DEDUP_EXT + MOE_HMMA_EXT + MOE_REDUCE_ANYK) ==="
+    LLAMA_SM70_MOE_REDUCE_ANYK=1 LLAMA_SM70_MOE_DEDUP=1 LLAMA_SM70_MOE_DEDUP_EXT=1 LLAMA_SM70_MOE_HMMA=1 LLAMA_SM70_MOE_HMMA_EXT=1 \
+      "$TBO" test -b CUDA0 -o MUL_MAT_ID -p "type_a=(iq3_s|iq3_xxs|iq2_xs|iq2_xxs|q2_K|iq4_nl|iq4_xs|q4_K|q8_0)" | tail -n 5
+    echo "=== extra 5/6: MUL_MAT_FUSION MoE gated SwiGLU (MOE_DEDUP_EXT + MOE_HMMA_EXT) ==="
+    LLAMA_SM70_MOE_DEDUP=1 LLAMA_SM70_MOE_DEDUP_EXT=1 LLAMA_SM70_MOE_HMMA=1 LLAMA_SM70_MOE_HMMA_EXT=1 \
+      "$TBO" test -b CUDA0 -o MUL_MAT_FUSION -p "type=(iq3_s|iq3_xxs|iq2_xs|iq2_xxs|q2_K|iq4_xs|q4_K),.*use_id=1" | tail -n 5
+    echo "=== extra 6/7: LIGHTNING_INDEXER multi-head 16/32/64 HMMA (INDEXER_MULTIHEAD_HMMA) ==="
+    LLAMA_SM70_INDEXER_HMMA=1 LLAMA_SM70_INDEXER_DECODE_HMMA=1 LLAMA_SM70_INDEXER_MULTIHEAD_HMMA=1 \
+      "$TBO" test -b CUDA0 -o LIGHTNING_INDEXER | tail -n 5
+    echo "=== extra 7/7: MUL_MAT F16/BF16 coalesced GEMV (MMVF_VEC4_F16) + dual GDN norm+scale (DUAL_NORM_SCALE) ==="
+    LLAMA_SM70_MMVF_VEC4_F16=1 "$TBO" test -b CUDA0 -o MUL_MAT -p "type_a=(f16|bf16),type_b=f32" | tail -n 5
+    LLAMA_SM70_DUAL_NORM_SCALE=1 "$TBO" test -b CUDA0 -o RMS_NORM | tail -n 5
+  fi
   exit 0
 fi
 

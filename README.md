@@ -132,6 +132,26 @@ curl -fsSL https://raw.githubusercontent.com/hac01/v100fast-qwen38-27b/main/inst
 
 OpenAI-compatible endpoint: `http://127.0.0.1:8080/v1` (model alias `qwen4-35b-a3b` or `qwen3.8-27b`). Works out of the box with OpenCode, Hermes, Cline, Continue, and standard OpenAI SDKs — with full GPU `--backend-sampling` active even during tool calling and JSON-schema grammar turns.
 
+### Several GPUs, RAM and NVMe offload
+
+Mixed V100 rigs (e.g. one 32 GB + three 16 GB cards) are planned with `scripts/gpu_plan.py` and launched with `scripts/serve.sh --plan` (or `--gpus`, `--split-mode`, `--tensor-split`, `--n-cpu-moe`, `--table-on`). See [docs/MULTI_GPU.md](docs/MULTI_GPU.md) for layouts per model, how long-context decode stays flat, offload costs and the bring-up checklist. DeepSeek V4.1-Flash on the same rig: [docs/DEEPSEEK.md](docs/DEEPSEEK.md).
+
+### Control Panel (Web UI)
+
+A dependency-free web panel to load / unload models, keep named launch configs, and watch live decode & prefill tok/s, VRAM, GPU busy %, power, temperature, CPU and host RAM:
+
+```bash
+python3 ~/v100fast-qwen38-27b/panel/server.py            # open http://127.0.0.1:8090
+# Reach it from another machine (a token is required off loopback):
+python3 ~/v100fast-qwen38-27b/panel/server.py --host 0.0.0.0 --token "$(openssl rand -hex 16)"
+# Over SSH instead: ssh -L 8090:127.0.0.1:8090 your-v100-box
+```
+
+- **Configs**: built-in presets (Qwen4 128K `f16`, Qwen4 448K `q8_0`, Qwen3.8 + DSpine 224K, Qwen4 stock baseline) plus your own, saved to `panel/configs.json`. Each config sets profile, model / drafter file, context, KV type, `-ub`, draft settings, cache RAM, port, power cap, stock engine, and any `LLAMA_SM70_*` toggle for A/B runs.
+- **Load / unload** runs `scripts/serve.sh` with that config; switching unloads the current model first. The model keeps running if the panel stops, and the next panel start picks it up again.
+- **Live stats** come from `nvidia-smi`, `/proc`, and llama-server's `/metrics` and `/slots` (sampled once a second, 15 minutes of history). Decode is shown live while a request is generating; prefill per finished prompt.
+- **Speed test** sends one uncached prompt (512 to 100K tokens) and reports prefill, decode, draft acceptance and wall time.
+
 ---
 
 ## Hardware & Memory Footprint
@@ -309,10 +329,15 @@ v100fast-qwen38-27b/
 │   └── v100fast-qwen4.patch      # Clean git diff against pinned ggml-org/llama.cpp@7258196 (qwen4)
 ├── overlay/
 │   └── ggml/src/ggml-cuda/       # Shared Volta sm_70 kernels + vendored CuTe/FA2 headers
+├── panel/
+│   ├── server.py                 # Web control panel: load/unload, configs, live GPU + tok/s stats
+│   └── index.html                # Panel UI (served by server.py, no external dependencies)
 ├── scripts/
 │   ├── build.sh                  # Standalone clone + patch + sm_70 CMake build (--profile, --stock)
 │   ├── serve.sh                  # Production server launcher (--profile qwen38|qwen4)
 │   ├── verify.sh                 # Full CUDA test-backend-ops gate (14 qwen38 / 19 qwen4 gates)
+│   ├── gpu_plan.py               # Placement planner for several (unequal) V100s, RAM / NVMe offload
+│   ├── parity.py                 # Greedy-decoding parity between two server setups
 │   └── bench.py                  # Reproducible short & long-context benchmark
 ├── docs/
 │   └── ARCHITECTURE.md           # Technical deep dive (SASS, nsys, Qwen3.8 + Qwen4 wins & dead ends)

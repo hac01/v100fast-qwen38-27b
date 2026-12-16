@@ -480,10 +480,11 @@ static void run_p96(
         const half * mask_last_q, int64_t mask_q_stride,
         const half * mask_kv, int64_t mask_kv_stride) {
     auto kfn = sm70_prefill96_kernel<KM, VM, MM>;
-    static bool attr_set = false;
-    if (!attr_set) {
+    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {};  // cudaFuncSetAttribute is per device (multi-GPU)
+    const int attr_dev = ggml_cuda_get_device();
+    if (!attr_set[attr_dev]) {
         CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes));
-        attr_set = true;
+        attr_set[attr_dev] = true;
     }
     kfn<<<grid, kThreads, kSmemBytes, stream>>>(
         q, q_row, q_head, k, v, k_row, k_head, v_row, v_head,
@@ -972,11 +973,12 @@ static void run_bc128(
         const half * mask_last_q, int64_t mask_q_stride,
         const half * mask_kv, int64_t mask_kv_stride) {
     auto kfn = sm70_prefill_bc128_kernel<MM>;
-    static bool attr_set = false;
-    if (!attr_set) {
+    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {};  // cudaFuncSetAttribute is per device (multi-GPU)
+    const int attr_dev = ggml_cuda_get_device();
+    if (!attr_set[attr_dev]) {
         CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kB128_SmemBytes));
         CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-        attr_set = true;
+        attr_set[attr_dev] = true;
     }
     kfn<<<grid, kB128_Threads, kB128_SmemBytes, stream>>>(
         q, q_row, q_head, k, v, k_row, k_head, v_row, v_head,
@@ -1519,11 +1521,12 @@ static void run_br128_bc64(
         const half * mask_last_q, int64_t mask_q_stride,
         const half * mask_kv, int64_t mask_kv_stride) {
     auto kfn = sm70_prefill_br128_bc64_kernel<MM>;
-    static bool attr_set = false;
-    if (!attr_set) {
+    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {};  // cudaFuncSetAttribute is per device (multi-GPU)
+    const int attr_dev = ggml_cuda_get_device();
+    if (!attr_set[attr_dev]) {
         CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kB128x64_SmemBytes));
         CUDA_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-        attr_set = true;
+        attr_set[attr_dev] = true;
     }
     kfn<<<grid, kB128x64_Threads, kB128x64_SmemBytes, stream>>>(
         q, q_row, q_head, k, v, k_row, k_head, v_row, v_head,
