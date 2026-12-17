@@ -97,6 +97,26 @@ __global__ void gdn_chunk_prep_kernel(
         dst = v16 + row * GDN_CHUNK_SM70_D;
     }
 
+    if ((((uintptr_t) src) & 15u) == 0 && (((uintptr_t) dst) & 7u) == 0) {
+        float4 v4 = reinterpret_cast<const float4 *>(src)[lane];
+        if (l2norm && warp_id < n_k) {
+            float ss = v4.x * v4.x + v4.y * v4.y + v4.z * v4.z + v4.w * v4.w;
+            ss = warp_reduce_sum<GDN_CHUNK_SM70_WARP>(ss);
+            const float nrm = rsqrtf(ss / GDN_CHUNK_SM70_D + eps) * scale;
+            v4.x *= nrm;
+            v4.y *= nrm;
+            v4.z *= nrm;
+            v4.w *= nrm;
+        }
+        const half2 h01 = __float22half2_rn(make_float2(v4.x, v4.y));
+        const half2 h23 = __float22half2_rn(make_float2(v4.z, v4.w));
+        uint2 packed;
+        packed.x = *reinterpret_cast<const uint32_t *>(&h01);
+        packed.y = *reinterpret_cast<const uint32_t *>(&h23);
+        reinterpret_cast<uint2 *>(dst)[lane] = packed;
+        return;
+    }
+
     float x[GDN_CHUNK_SM70_D / GDN_CHUNK_SM70_WARP];
 #pragma unroll
     for (int r = 0; r < GDN_CHUNK_SM70_D / GDN_CHUNK_SM70_WARP; r++) {
@@ -129,6 +149,19 @@ __global__ void gdn_chunk_store_kernel(const half2 * __restrict__ src, float2 * 
     }
 }
 
+__global__ void gdn_chunk_store_vec8_kernel(const uint4 * __restrict__ src, float4 * __restrict__ dst, const int64_t n8) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n8) {
+        const uint4 pk = src[i];
+        const float2 f01 = __half22float2(*reinterpret_cast<const half2 *>(&pk.x));
+        const float2 f23 = __half22float2(*reinterpret_cast<const half2 *>(&pk.y));
+        const float2 f45 = __half22float2(*reinterpret_cast<const half2 *>(&pk.z));
+        const float2 f67 = __half22float2(*reinterpret_cast<const half2 *>(&pk.w));
+        dst[2 * i + 0] = make_float4(f01.x, f01.y, f23.x, f23.y);
+        dst[2 * i + 1] = make_float4(f45.x, f45.y, f67.x, f67.y);
+    }
+}
+
 // kkt_solve + fused forward. HV/HK > 0 instantiate the kernels with compile-time head counts.
 template <int HV, int HK>
 static void gdn_chunk_launch_kkt_fwd(half_t * a, const ggml_cuda_gdn_chunk_args & args, int * chunk_indices, int * chunk_offsets,
@@ -152,9 +185,16 @@ int64_t ggml_cuda_gdn_chunk_sm70_n_tokens(int cc, int64_t S_v, int64_t H, int64_
     }
     GGML_ASSERT(K >= 1 && K <= GDN_CHUNK_SM70_CHUNK);
 
-    // the chunked kernels do not write snapshots, keep >= K tokens for the recurrent kernel
+    // the chunked kernels do not write multi-slot snapshots: keep >= K tokens when K > 1.
+    // With K == 1 and LLAMA_SM70_GDN_ZERO_TAIL=1, exact multiples of 64 (e.g. -ub 2048) write the final
+    // state directly via h_out and skip the 64-token scalar recurrent tail + h_mid copy completely.
+    static const bool gdn_zero_tail = [] {
+        const char * e = getenv("LLAMA_SM70_GDN_ZERO_TAIL");
+        return e && e[0] == '1';
+    }();
+    const int64_t min_tail = (K > 1 || !gdn_zero_tail) ? K : 0;
     int64_t tail = n_tokens % GDN_CHUNK_SM70_CHUNK;
-    if (tail < K) {
+    if (tail < min_tail) {
         tail += GDN_CHUNK_SM70_CHUNK;
     }
     const int64_t n_c = n_tokens - tail;
@@ -232,9 +272,16 @@ void ggml_cuda_gdn_chunk_sm70(ggml_backend_cuda_context & ctx, const ggml_cuda_g
     }
 
     const int64_t n2 = n * H * (GDN_CHUNK_SM70_D / 2);
-    const unsigned int n_blocks = (unsigned int) ((n2 + 255) / 256);
-    gdn_chunk_store_kernel<<<n_blocks, 256, 0, stream>>>(
-        reinterpret_cast<const half2 *>(o16.get()), reinterpret_cast<float2 *>(args.dst), n2);
+    if ((n2 & 3) == 0 && ((((uintptr_t) o16.get()) | ((uintptr_t) args.dst)) & 15u) == 0) {
+        const int64_t n8 = n2 >> 2;
+        const unsigned int n_blocks = (unsigned int) ((n8 + 255) / 256);
+        gdn_chunk_store_vec8_kernel<<<n_blocks, 256, 0, stream>>>(
+            reinterpret_cast<const uint4 *>(o16.get()), reinterpret_cast<float4 *>(args.dst), n8);
+    } else {
+        const unsigned int n_blocks = (unsigned int) ((n2 + 255) / 256);
+        gdn_chunk_store_kernel<<<n_blocks, 256, 0, stream>>>(
+            reinterpret_cast<const half2 *>(o16.get()), reinterpret_cast<float2 *>(args.dst), n2);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1927,7 +1927,10 @@ static void q4k_skinny_mul_mat_launch_t(const uint8_t * codes, const half * inpu
     }();
     if (nt_on && m >= 2 && n % 64 == 0) {
         if (m <= 8) {
-            if (wavefix_on && (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K || T == GGML_TYPE_IQ4_XS)) {
+            constexpr bool k_wavefix_type =
+                (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K || T == GGML_TYPE_IQ4_XS ||
+                 T == GGML_TYPE_Q3_K || T == GGML_TYPE_Q2_K || T == GGML_TYPE_IQ4_NL);
+            if (wavefix_on && k_wavefix_type) {
                 if (n <= 2560 && config.split_k == 16) {
                     // K/V (n=1024 -> 32 CTAs), Qwen4 out (n=2048 -> 64 CTAs), Flash-Next out (n=2560 -> 80 CTAs = 100% 80-SM saturation vs 40 CTAs 50% idle!)
                     q4k_skinny_nt_kernel<T, 16, 1, 1, 1, 1><<<n / 32, 32 * 16, 0, stream>>>(codes, input, output, n, k, m);
@@ -1961,12 +1964,11 @@ static void q4k_skinny_mul_mat_launch_t(const uint8_t * codes, const half * inpu
                     return;
                 }
             }
-            if (nt4_on && n % 128 == 0 && n / 128 >= 80 &&
-                (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K || T == GGML_TYPE_IQ4_XS)) {
+            if (nt4_on && n % 128 == 0 && n / 128 >= 80 && k_wavefix_type) {
                 q4k_skinny_nt_kernel<T, 8, 1, 1, 4, 2><<<n / 128, 32 * 8, 0, stream>>>(codes, input, output, n, k, m);
             } else if (config.split_k == 16 && n / 64 < 160 && !sk8_all) {
                 q4k_skinny_nt_kernel<T, 16, 1, 1, 2><<<n / 64, 32 * 16, 0, stream>>>(codes, input, output, n, k, m);
-            } else if (cta3_on && (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K || T == GGML_TYPE_IQ4_XS)) {
+            } else if (cta3_on && k_wavefix_type) {
                 q4k_skinny_nt_kernel<T, 8, 1, 1, 2, 3><<<n / 64, 32 * 8, 0, stream>>>(codes, input, output, n, k, m);
             } else {
                 q4k_skinny_nt_kernel<T, 8, 1, 1, 2><<<n / 64, 32 * 8, 0, stream>>>(codes, input, output, n, k, m);
@@ -2946,7 +2948,9 @@ bool ggml_cuda_q4k_skinny_hc_up_pre(ggml_backend_cuda_context & ctx,
     const ggml_tensor * xn    = hc_pre_node->src[0];
     const bool type_ok = w_up != nullptr &&
         (w_up->type == GGML_TYPE_Q6_K || w_up->type == GGML_TYPE_Q5_K ||
-         w_up->type == GGML_TYPE_Q4_K || w_up->type == GGML_TYPE_IQ4_XS);
+         w_up->type == GGML_TYPE_Q4_K || w_up->type == GGML_TYPE_IQ4_XS ||
+         w_up->type == GGML_TYPE_Q3_K || w_up->type == GGML_TYPE_Q2_K ||
+         w_up->type == GGML_TYPE_IQ4_NL);
     if (!lo_in || !w_up || !xn || !ggml_cuda_q4k_skinny_is_repacked(w_up) || !type_ok) {
         return false;
     }
@@ -3003,6 +3007,9 @@ bool ggml_cuda_q4k_skinny_hc_up_pre(ggml_backend_cuda_context & ctx,
             case GGML_TYPE_Q5_K:   launch_8col(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});   break;
             case GGML_TYPE_Q4_K:   launch_8col(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});   break;
             case GGML_TYPE_IQ4_XS: launch_8col(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{}); break;
+            case GGML_TYPE_Q3_K:   launch_8col(std::integral_constant<ggml_type, GGML_TYPE_Q3_K>{});   break;
+            case GGML_TYPE_Q2_K:   launch_8col(std::integral_constant<ggml_type, GGML_TYPE_Q2_K>{});   break;
+            case GGML_TYPE_IQ4_NL: launch_8col(std::integral_constant<ggml_type, GGML_TYPE_IQ4_NL>{}); break;
             default: return false;
         }
     } else {

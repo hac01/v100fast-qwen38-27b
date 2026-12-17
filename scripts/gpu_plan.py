@@ -334,16 +334,183 @@ def layer_split(model, gpus, ctx, kv_type, ub, parallel):
     return counts, rows, order
 
 
-def tensor_split_fit(model, gpus, ctx, kv_type, ub, parallel):
+def balanced_layer_split(model, gpus, ctx, kv_type, ub, parallel, max_fill=0.94):
+    """Contiguous layers per card, big card last, minimizing the slowest pipeline stage (max layers/card)
+    subject to each card staying under max_fill of its free VRAM. Falls back to layer_split if tighter."""
+    order = sorted(range(len(gpus)), key=lambda i: (gpus[i]["total_gib"], -i))  # biggest last
+    n_gpu = len(order)
+    L = model["layers"]
+    n_lay = len(L)
+    if n_gpu <= 1:
+        return layer_split(model, gpus, ctx, kv_type, ub, parallel)
+    kv_tok = kv_bytes_per_token(model, kv_type) * ctx * parallel
+    layer_gib = [(l["dense"] + l["experts"] + (kv_tok if l["attn"] else 0)) / GiB for l in L]
+    pref_gib = [0.0]
+    pref_attn = [0]
+    for l, g in zip(L, layer_gib):
+        pref_gib.append(pref_gib[-1] + g)
+        pref_attn.append(pref_attn[-1] + (1 if l["attn"] else 0))
+    tail = model.get("output_gib", 0) + model.get("mtp_gib", 0)
+
+    def solve(fill_cap):
+        # dp[k][i] = (best_tuple, prev_i) using first k cards to cover layers [0..i)
+        # Minimize (max_layers_on_a_card, max_attn_layers_on_a_card, max_fill_fraction)
+        inf = (10 ** 9, 10 ** 9, 10.0)
+        dp = [[(inf, -1)] * (n_lay + 1) for _ in range(n_gpu + 1)]
+        dp[0][0] = ((0, 0, 0.0), -1)
+        for k in range(1, n_gpu + 1):
+            gi = order[k - 1]
+            last = k == n_gpu
+            free = gpus[gi]["total_gib"] - gpus[gi]["used_gib"]
+            extra = tail if last else 0.0
+            for prev_i in range(n_lay + 1):
+                prev_cost = dp[k - 1][prev_i][0]
+                if prev_cost[0] >= 10 ** 9:
+                    continue
+                # Each card gets at least 1 layer when possible, up to remaining layers
+                lo_n = 1 if (n_lay - prev_i) >= (n_gpu - k + 1) else 0
+                hi_n = n_lay - prev_i if last else (n_lay - prev_i - (n_gpu - k))
+                for n in range(lo_n, max(lo_n, hi_n) + 1):
+                    end_i = prev_i + n
+                    if last and end_i != n_lay:
+                        continue
+                    used = extra + (pref_gib[end_i] - pref_gib[prev_i])
+                    res = reserve_gib(ub, last, model, n)
+                    frac = (used + res) / free if free > 0 else 10.0
+                    if frac > fill_cap:
+                        break
+                    qsa = pref_attn[end_i] - pref_attn[prev_i]
+                    cand = (max(prev_cost[0], n), max(prev_cost[1], qsa), max(prev_cost[2], frac))
+                    if cand < dp[k][end_i][0]:
+                        dp[k][end_i] = (cand, prev_i)
+        if dp[n_gpu][n_lay][0][0] >= 10 ** 9:
+            return None
+        counts = [0] * n_gpu
+        cur = n_lay
+        for k in range(n_gpu, 0, -1):
+            prev_i = dp[k][cur][1]
+            counts[k - 1] = cur - prev_i
+            cur = prev_i
+        rows, idx = [], 0
+        for pos, (gi, n) in enumerate(zip(order, counts)):
+            last = pos == n_gpu - 1
+            free = gpus[gi]["total_gib"] - gpus[gi]["used_gib"]
+            used = (tail if last else 0.0) + (pref_gib[idx + n] - pref_gib[idx])
+            res = reserve_gib(ub, last, model, n)
+            rows.append(dict(gpu=gi, layers=n, weights_kv_gib=used, reserve_gib=res, free_gib=free))
+            idx += n
+        return counts, rows, order
+
+    for cap in (max_fill, 0.98, 1.0):
+        res = solve(cap)
+        if res is not None:
+            return res
+    return layer_split(model, gpus, ctx, kv_type, ub, parallel)
+
+
+def pipeline_prefill_speedup(model, counts, batch=16384, ub=2048):
+    """Planning estimate of multi-GPU pipeline-parallel prefill speedup over 1 card."""
+    active = [c for c in (counts or []) if c > 0]
+    p = len(active)
+    if p <= 1:
+        return 1.0, 1.0, 1.0
+    n_lay = len(model["layers"])
+    stage_factor = n_lay / max(active)
+    m = max(1, batch // max(1, ub))
+    fill_eff = m / (m + p - 1)
+    return stage_factor * fill_eff, stage_factor, fill_eff
+
+
+def tensor_split_plan(model, gpus, ctx, kv_type, ub, parallel):
+    """Asymmetric tensor-parallel placement (-sm tensor -ts) via water-filling.
+    Minimizes the bottleneck GPU's split fraction (maximizing aggregate HBM2 bandwidth)
+    while keeping every card under VRAM cap including mirrored indexer/shared-expert tensors."""
     n = len(gpus)
+    if n == 0:
+        return dict(ok=False, ts=None, rows=[], max_frac=1.0, per_card_even=0.0, smallest=0.0)
     weights = sum(l["dense"] + l["experts"] for l in model["layers"]) / GiB + model.get("output_gib", 0) + model.get("mtp_gib", 0)
-    kv = kv_bytes_per_token(model, kv_type) * ctx * parallel * sum(l["attn"] for l in model["layers"]) / GiB
-    per_card = (weights + kv) / n + reserve_gib(ub, True, model, math.ceil(len(model["layers"]) / n))
-    smallest = min(g["total_gib"] - g["used_gib"] for g in gpus)
-    return per_card, smallest
+    n_attn = sum(l["attn"] for l in model["layers"])
+    kv_scale = {"f16": 1.0, "q8_0": 34 / 64, "q4_0": 18 / 64}[kv_type]
+    kv_total = kv_bytes_per_token(model, kv_type) * ctx * parallel * n_attn / GiB
+    # Shared experts (~1.5% on Qwen4/Flash-Next) and indexer/MLA caches stay mirrored per card in llama-model.cpp.
+    prof = model.get("profile")
+    mirrored_weights = weights * 0.015 if (prof in ("qwen4", "flashnext") and model.get("experts", 0) > 0) else 0.0
+    if prof == "deepseek41":
+        # MLA latent cache is mirrored across TP ranks (llama-model.cpp:603).
+        mirrored_kv = kv_total
+        split_kv = 0.0
+    elif prof in ("qwen4", "flashnext"):
+        # QSA cache_idx_k (1 head * 128 * 2 * sizeof(type_k) = 512 B/tok/layer at f16) is mirrored; K/V heads split.
+        mirrored_kv = min(kv_total, 512.0 * kv_scale * ctx * parallel * n_attn / GiB)
+        split_kv = max(0.0, kv_total - mirrored_kv)
+    else:
+        mirrored_kv = model.get("kv_u", 0) * ctx * parallel * n_attn / GiB
+        split_kv = max(0.0, kv_total - mirrored_kv)
+    split_total = max(0.0, weights - mirrored_weights) + split_kv
+    mirrored_total = mirrored_weights + mirrored_kv
+
+    main_i = max(range(n), key=lambda i: (gpus[i]["total_gib"], i))
+    # In TP each card holds a slice of all layers; compute buffers scale with ub (only main card holds sampling/logits).
+    reserves = [reserve_gib(ub, i == main_i, model, math.ceil(len(model["layers"]) / n)) for i in range(n)]
+    frees = [g["total_gib"] - g["used_gib"] for g in gpus]
+    per_card_even = mirrored_total + split_total / n + max(reserves)
+    smallest = min(frees)
+
+    def solve(fill_cap):
+        avails = [frees[i] * fill_cap - mirrored_total - reserves[i] for i in range(n)]
+        if any(a <= 0.05 for a in avails) or sum(avails) < split_total:
+            return None
+        # Water-filling: minimize max_i(share_i) subject to 0 < share_i <= avail_i and sum(share_i) == split_total.
+        shares = [0.0] * n
+        rem = split_total
+        open_idx = list(range(n))
+        while open_idx:
+            target = rem / len(open_idx)
+            capped = [i for i in open_idx if avails[i] < target - 1e-9]
+            if not capped:
+                for i in open_idx:
+                    shares[i] = target
+                rem = 0.0
+                break
+            for i in capped:
+                shares[i] = avails[i]
+                rem -= avails[i]
+            open_idx = [i for i in open_idx if i not in capped]
+        if rem > 1e-6:
+            return None
+        fracs = [s / split_total if split_total > 0 else 1.0 / n for s in shares]
+        min_f = min(fracs)
+        is_even = (max(fracs) - min_f) < 1e-3
+        if is_even:
+            ts = [1] * n
+        else:
+            ts = [max(1, int(round(f / min_f * 10.0))) for f in fracs]
+        rows = []
+        for i in range(n):
+            rows.append(dict(
+                gpu=i,
+                frac=fracs[i],
+                weights_kv_gib=mirrored_total + shares[i],
+                reserve_gib=reserves[i],
+                free_gib=frees[i],
+            ))
+        return dict(ok=True, ts=ts, is_even=is_even, rows=rows, max_frac=max(fracs),
+                    per_card_even=per_card_even, smallest=smallest, fill_cap=fill_cap)
+
+    for cap in (0.94, 0.97, 0.995):
+        res = solve(cap)
+        if res is not None:
+            return res
+    return dict(ok=False, ts=None, is_even=True, rows=[], max_frac=1.0 / n,
+                per_card_even=per_card_even, smallest=smallest, fill_cap=1.0)
 
 
-def step_traffic(model, gpus, strategy, link_mode, counts=None):
+def tensor_split_fit(model, gpus, ctx, kv_type, ub, parallel):
+    tp = tensor_split_plan(model, gpus, ctx, kv_type, ub, parallel)
+    return tp["per_card_even"], tp["smallest"]
+
+
+def step_traffic(model, gpus, strategy, link_mode, counts=None, tp_max_frac=None):
     """Per decode step (one verify window): bytes each card reads, PCIe events and their cost."""
     m = model.get("draft_tokens", 2) + 1
     E, k = model.get("experts", 0), model.get("top_k", 0)
@@ -358,7 +525,8 @@ def step_traffic(model, gpus, strategy, link_mode, counts=None):
         act = m * hidden * 4 * 4               # 4 hyper-connection streams, f32
         return dict(read_gb=sum(per_layer) / 1e9, link_us=hops * (HOP_US + act / (slow * 1e3)), events=hops)
     n_ar = 2 * len(model["layers"])
-    return dict(read_gb=sum(per_layer) / 1e9 / len(gpus), link_us=n_ar * ALLREDUCE_US[link_mode], events=n_ar)
+    frac = tp_max_frac if tp_max_frac is not None else (1.0 / len(gpus))
+    return dict(read_gb=sum(per_layer) / 1e9 * frac, link_us=n_ar * ALLREDUCE_US[link_mode], events=n_ar)
 
 
 def prefill_link_ms(model, gpus, strategy, ub, counts=None):
@@ -405,17 +573,21 @@ def plan(a):
     main = max(range(len(gpus)), key=lambda i: (gpus[i]["total_gib"], i))
     main_free = gpus[main]["total_gib"] - gpus[main]["used_gib"]
     single_need = weights + kv_all + reserve_gib(a.ub, True, model, len(model["layers"]))
-    counts, rows, order = layer_split(model, gpus, a.ctx, kv_type, a.ub, a.parallel)
-    tp_card, tp_smallest = tensor_split_fit(model, gpus, a.ctx, kv_type, a.ub, a.parallel)
+    balance = getattr(a, "balance", "vram")
+    splitter = balanced_layer_split if balance == "prefill" else layer_split
+    counts, rows, order = splitter(model, gpus, a.ctx, kv_type, a.ub, a.parallel)
+    tp_plan = tensor_split_plan(model, gpus, a.ctx, kv_type, a.ub, a.parallel)
+    tp_card, tp_smallest = tp_plan["per_card_even"], tp_plan["smallest"]
     split_gpus = gpus
 
     # Use the fewest cards that hold it with headroom: every extra card is one more hand-off per step
     # (and one more k-pool copy). The biggest card stays; the others join largest first.
-    if counts and getattr(a, "fewest", True) and len(gpus) > 2:
+    # In --balance prefill mode, keep all cards so pipeline-parallel prefill maximizes throughput.
+    if counts and getattr(a, "fewest", True) and balance != "prefill" and len(gpus) > 2:
         others = sorted((i for i in range(len(gpus)) if i != main), key=lambda i: (-gpus[i]["total_gib"], i))
         for k in range(1, len(others)):
             sub = [gpus[main]] + [gpus[i] for i in others[:k]]
-            c, r, o = layer_split(model, sub, a.ctx, kv_type, a.ub, a.parallel)
+            c, r, o = splitter(model, sub, a.ctx, kv_type, a.ub, a.parallel)
             if c and max((x["weights_kv_gib"] + x["reserve_gib"]) / x["free_gib"] for x in r) <= 0.92:
                 split_gpus, counts, rows, order = sub, c, r, o
                 break
@@ -426,7 +598,7 @@ def plan(a):
     if not counts and single_need > main_free and model.get("experts") and a.strategy == "auto":
         for n in range(1, len(model["layers"]) + 1):
             trial = dict(model, layers=[dict(l, experts=0) if i < n else l for i, l in enumerate(model["layers"])])
-            c, r, o = layer_split(trial, gpus, a.ctx, kv_type, a.ub, a.parallel)
+            c, r, o = splitter(trial, gpus, a.ctx, kv_type, a.ub, a.parallel)
             if c:
                 split_gpus = gpus
                 n_cpu_moe = n
@@ -450,6 +622,8 @@ def plan(a):
 
     if a.strategy != "auto":
         strategy = a.strategy
+    elif balance == "prefill" and len(gpus) > 1 and counts:
+        strategy = "layer"
     elif single_need <= main_free:
         strategy = "single"
     elif counts:
@@ -469,12 +643,25 @@ def plan(a):
         keep = [j for j, i in enumerate(order) if strategy == "tensor" or (counts and counts[j] > 0)]
         visible = [sg[order[j]]["index"] for j in keep]
         flags = ["--gpus", ",".join(map(str, visible)), "--split-mode", strategy]
+        if strategy == "tensor":
+            if tp_plan["ok"] and tp_plan["ts"] and not tp_plan.get("is_even", True):
+                flags += ["--tensor-split", ",".join(map(str, tp_plan["ts"]))]
+            flags += ["--opt-all"]
         if strategy == "layer" and counts:
             c = [counts[j] for j in keep]
             c[-1] += 1                         # llama.cpp counts the output head as one more layer on the last card
             flags += ["--tensor-split", ",".join(map(str, c))]
-        if model.get("profile") == "qwen4":
-            flags += ["--draft-device", f"CUDA{len(visible) - 1}"]
+            if len(keep) > 1 and not n_cpu_moe:
+                pipe_batch = max(8 * a.ub, 8192)
+                if pipe_batch > 16384:
+                    pipe_batch = 16384
+                if balance == "prefill":
+                    flags += ["--batch", str(pipe_batch), "--opt-all"]
+        if model.get("profile") in ("qwen4", "flashnext"):
+            # Pin any drafter (MTP or DFlash2) to the largest card in CUDA_VISIBLE_DEVICES order.
+            main_idx = gpus[main]["index"]
+            draft_pos = visible.index(main_idx) if main_idx in visible else (len(visible) - 1)
+            flags += ["--draft-device", f"CUDA{draft_pos}"]
     if model.get("profile"):
         flags = ["--profile", model["profile"]] + flags
     if n_cpu_moe:
@@ -482,12 +669,14 @@ def plan(a):
     if table and table_on == "nvme":
         flags += ["--table-on", "nvme"]
     flags += ["--ctx", str(a.ctx), "--kv-type", kv_type]
+    if a.ub != 2048:
+        flags += ["--ub", str(a.ub)]
     if a.power_limit:
         flags += ["--power-limit", str(a.power_limit)]
 
     return dict(model=model, gpus=gpus, split_gpus=split_gpus, link_mode=link_mode, kv_type=kv_type, weights_gib=weights, kv_gib=kv_all,
                 main=main, single_need=single_need, main_free=main_free, counts=counts, rows=rows, order=order,
-                tp_card=tp_card, tp_smallest=tp_smallest, strategy=strategy, flags=flags,
+                tp_card=tp_card, tp_smallest=tp_smallest, tp_plan=tp_plan, strategy=strategy, flags=flags,
                 n_cpu_moe=n_cpu_moe, cpu_experts_gib=cpu_experts_gib, ram=ram, ram_need=ram_need, table_on=table_on)
 
 
@@ -563,7 +752,8 @@ def fmt_report(p, a):
     L.append(f"Single card  needs {p['single_need']:.1f} of {p['main_free']:.1f} GiB on GPU {g[p['main']]['index']}: "
              + ("fits. Fastest for one stream; use the other cards for a second model or more slots." if fits1 else "does not fit."))
     if p["counts"]:
-        L.append("Layer split  fits (-sm layer). Cards run one after another, so this adds room, not decode speed:")
+        mode_note = "compute-balanced for pipeline prefill" if getattr(a, "balance", "vram") == "prefill" else "VRAM-balanced"
+        L.append(f"Layer split  fits (-sm layer, {mode_note}). Decode runs stage-by-stage; prefill pipelines ubatches across cards:")
         start = 0
         sg = p["split_gpus"]
         if len(sg) < len(g):
@@ -575,21 +765,47 @@ def fmt_report(p, a):
                      f"{used:5.1f} / {r['free_gib']:.1f} GiB ({used / r['free_gib'] * 100:3.0f}%)"
                      + ("  + output head, drafter" if r is p["rows"][-1] else ""))
             start += c
+        if len([c for c in p["counts"] if c > 0]) > 1 and not p["n_cpu_moe"]:
+            pipe_b = max(8 * a.ub, 8192)
+            if pipe_b > 16384:
+                pipe_b = 16384
+            sp, sf, fe = pipeline_prefill_speedup(m, p["counts"], batch=pipe_b, ub=a.ub)
+            L.append(f"   Pipeline prefill (-b {pipe_b} -ub {a.ub} --opt-all): up to ~{sp:.2f}x vs 1 card "
+                     f"(stage balance {sf:.2f}x × {pipe_b // max(1, a.ub)}-ubatch fill {fe * 100:.0f}%)")
+            if getattr(a, "balance", "vram") != "prefill":
+                bc, _, _ = balanced_layer_split(m, g, a.ctx, p["kv_type"], a.ub, a.parallel)
+                if bc:
+                    bsp, bsf, _ = pipeline_prefill_speedup(m, bc, batch=pipe_b, ub=a.ub)
+                    if bsp > sp * 1.08:
+                        L.append(f"   tip: --balance prefill ({','.join(map(str, bc))} layers across {len(bc)} cards) raises pipeline prefill ceiling to ~{bsp:.2f}x (stage balance {bsf:.2f}x)")
     else:
         short = sum(r["weights_kv_gib"] + r["reserve_gib"] - r["free_gib"] for r in p["rows"] if r["weights_kv_gib"] + r["reserve_gib"] > r["free_gib"])
         L.append(f"Layer split  does not fit (about {max(short, 0.5):.1f} GiB short). Try a smaller quant, --kv-type q8_0, a shorter --ctx,"
                  " or keep some layers' experts in RAM.")
     if p["n_cpu_moe"]:
         L.append(f"   with the experts of layers 0-{p['n_cpu_moe'] - 1} ({p['cpu_experts_gib']:.1f} GiB) kept in host RAM (--n-cpu-moe {p['n_cpu_moe']})")
-    tp_ok = p["tp_card"] <= p["tp_smallest"]
-    L.append(f"Tensor split needs {p['tp_card']:.1f} GiB per card, smallest card has {p['tp_smallest']:.1f}: "
-             + ("fits (-sm tensor, experimental)." if tp_ok else "does not fit (it splits evenly, so the 16 GB cards bound it)."))
+    tp = p.get("tp_plan") or {}
+    tp_ok = bool(tp.get("ok"))
+    if tp_ok:
+        ts_str = ",".join(map(str, tp["ts"]))
+        bw_x = 1.0 / tp["max_frac"]
+        kind = "even" if tp.get("is_even", True) else f"asymmetric -ts {ts_str}"
+        L.append(f"Tensor split fits ({kind}, ~{bw_x:.2f}x HBM2 bandwidth ceiling via LLAMA_SM70_TP_FFN_FINE=1 + LLAMA_SM70_AR_NGPU=1; run scripts/parity.py first):")
+        for r in tp["rows"]:
+            x = g[r["gpu"]]
+            used = r["weights_kv_gib"] + r["reserve_gib"]
+            L.append(f"   GPU {x['index']} ({x['total_gib']:.0f} GiB): {r['frac'] * 100:4.1f}% split "
+                     f"{used:5.1f} / {r['free_gib']:.1f} GiB ({used / r['free_gib'] * 100:3.0f}%)")
+    else:
+        L.append(f"Tensor split does not fit at --ub {a.ub} (even split needs {p['tp_card']:.1f} GiB/card, smallest has {p['tp_smallest']:.1f} GiB;"
+                 " try --ub 1024, --kv-type q8_0, or a 5th card).")
     L.append("")
     L.append("Per decode step (one verify window), planning figures:")
     for s in ("single", "layer", "tensor"):
         if (s == "single" and not fits1) or (s == "layer" and not p["counts"]) or (s == "tensor" and not tp_ok):
             continue
-        t = step_traffic(m, p["split_gpus"] if s == "layer" else g, s, p["link_mode"], p["counts"])
+        t = step_traffic(m, p["split_gpus"] if s == "layer" else g, s, p["link_mode"], p["counts"],
+                         tp_max_frac=(tp.get("max_frac") if s == "tensor" else None))
         hbm_ms = t["read_gb"] / V100_HBM_GBS * 1e3
         pf = prefill_link_ms(m, g, s, a.ub, p["counts"])
         L.append(f"   {s:<7} reads {t['read_gb']:.2f} GB per card ({hbm_ms:.1f} ms at HBM speed) · "
@@ -661,6 +877,8 @@ def main():
     ap.add_argument("--link", choices=["host", "p2p"], default="host", help="with manual --gpus: can the cards talk peer-to-peer")
     ap.add_argument("--ctx", default="131072", help="tokens, or 'max' for the longest context that fits on the GPUs (no CPU experts)")
     ap.add_argument("--all-cards", dest="fewest", action="store_false", help="split over every card, not the fewest that fit")
+    ap.add_argument("--balance", choices=["vram", "prefill"], default="vram",
+                    help="layer split objective: 'vram' (equal fill fraction) or 'prefill' (equalize stage lengths across all cards for pipeline-parallel prefill)")
     ap.add_argument("--kv-type", choices=["f16", "q8_0", "q4_0"])
     ap.add_argument("--ub", type=int, default=2048)
     ap.add_argument("--parallel", type=int, default=1, help="server slots (-np); KV grows with it")

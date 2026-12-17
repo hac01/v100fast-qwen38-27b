@@ -217,6 +217,35 @@ class Placement(unittest.TestCase):
         self.assertEqual(p["table_on"], "nvme")
         self.assertLessEqual(p["ram_need"], 64.0)
 
+    def test_prefill_balance_equalizes_five_card_flash_next(self):
+        p_vram = gpu_plan.plan(args(model="qwen38-flash-next", quant="IQ3_S", ctx=262144, gpus="32,16,16,16,16", ram_gib=64.0, balance="vram"))
+        p_pf   = gpu_plan.plan(args(model="qwen38-flash-next", quant="IQ3_S", ctx=262144, gpus="32,16,16,16,16", ram_gib=64.0, balance="prefill"))
+        self.assertEqual(p_pf["strategy"], "layer")
+        self.assertEqual(sum(p_pf["counts"]), 48)
+        self.assertLessEqual(max(p_pf["counts"]), 10)
+        self.assertLess(max(p_pf["counts"]), max(p_vram["counts"]))
+        self.assertIn("--batch", p_pf["flags"])
+        self.assertIn("--opt-all", p_pf["flags"])
+
+    def test_prefill_balance_splits_evenly_when_vram_allows(self):
+        p = gpu_plan.plan(args(model="qwen38-flash-next", quant="IQ3_XXS", ctx=262144, gpus="32,16,16,16", ram_gib=64.0, balance="prefill"))
+        self.assertEqual(p["counts"], [12, 12, 12, 12])
+        p35 = gpu_plan.plan(args(model="qwen4-35b-a3b", ctx=131072, gpus="32,16,16,16", ram_gib=64.0, balance="prefill"))
+        self.assertEqual(p35["strategy"], "layer")
+        self.assertEqual(p35["counts"], [10, 10, 10, 10])
+
+    def test_asymmetric_tensor_split_5gpu_ud_iq4_xs_256k(self):
+        p = gpu_plan.plan(args(model="qwen38-flash-next", quant="UD-IQ4_XS", ctx=262144, kv_type="f16",
+                               ub=1024, gpus="32,16,16,16,16", ram_gib=64.0, strategy="tensor"))
+        self.assertTrue(p["tp_plan"]["ok"])
+        self.assertFalse(p["tp_plan"]["is_even"])
+        self.assertGreater(p["tp_plan"]["ts"][0], p["tp_plan"]["ts"][1])
+        self.assertIn("--tensor-split", p["flags"])
+        self.assertIn("--opt-all", p["flags"])
+        self.assertIn("--draft-device", p["flags"])
+        self.assertEqual(p["flags"][p["flags"].index("--draft-device") + 1], "CUDA0")
+        self.assertLess(p["tp_plan"]["max_frac"], 0.40)
+
 
 if __name__ == "__main__":
     unittest.main()

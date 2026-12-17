@@ -22,11 +22,15 @@ KV_TYPE="${KV_TYPE:-}"
 MODEL_FILE="${MODEL_FILE:-}"
 DRAFT_FILE="${DRAFT_FILE:-}"
 CTX="${CTX:-}"
+BATCH="${BATCH:-}"
 UB="${UB:-2048}"
 DRAFT_UB="${DRAFT_UB:-}"
+BALANCE="${BALANCE:-}"
 CRAM="${CRAM:-}"
 CKPT="${CKPT:-8}"
 NMAX="${NMAX:-}"
+NMAX_SET=0
+SPEC_TYPE_ARG="${SPEC_TYPE_ARG:-}"
 PL="${PL:-220}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8080}"
@@ -54,9 +58,12 @@ while [ $# -gt 0 ]; do
     --model-path)    MODEL_FILE="$2"; shift 2 ;;
     --draft-path)    DRAFT_FILE="$2"; shift 2 ;;
     --ctx)           CTX="$2"; shift 2 ;;
+    --batch|-b)      BATCH="$2"; shift 2 ;;
     --ub)            UB="$2"; shift 2 ;;
     --draft-ub)      DRAFT_UB="$2"; shift 2 ;;
-    --n-max)         NMAX="$2"; shift 2 ;;
+    --balance)       BALANCE="$2"; shift 2 ;;
+    --n-max)         NMAX="$2"; NMAX_SET=1; shift 2 ;;
+    --spec-type)     SPEC_TYPE_ARG="$2"; shift 2 ;;
     --cache-ram)     CRAM="$2"; shift 2 ;;
     --host)          HOST="$2"; shift 2 ;;
     --port)          PORT="$2"; shift 2 ;;
@@ -73,10 +80,10 @@ while [ $# -gt 0 ]; do
     --lookup)        LOOKUP=1; shift ;;
     --opt-all)       OPT_ALL=1; shift ;;
     -h|--help)
-      echo "Usage: $0 [--profile qwen38|qwen4|flashnext|deepseek41] [--stock] [--opt-all] [--background] [--host 127.0.0.1] [--port 8080] [--ctx N] [--ub N] [--draft-ub N] [--kv-type f16|q8_0] [--model-path FILE] [--draft-path FILE|none] [--cache-ram MB] [--power-limit W]"
-      echo "       multi-GPU: [--gpus 3,2,1,0] [--split-mode layer|tensor] [--tensor-split 8,8,8,17] [--draft-device CUDA3] [--plan]"
+      echo "Usage: $0 [--profile qwen38|qwen4|flashnext|deepseek41] [--stock] [--opt-all] [--background] [--host 127.0.0.1] [--port 8080] [--ctx N] [--batch N] [--ub N] [--draft-ub N] [--kv-type f16|q8_0] [--model-path FILE] [--draft-path FILE|none] [--cache-ram MB] [--power-limit W]"
+      echo "       multi-GPU: [--gpus 3,2,1,0] [--split-mode layer|tensor] [--tensor-split 8,8,8,17] [--draft-device CUDA3] [--plan] [--balance vram|prefill]"
       echo "       offload:   [--n-cpu-moe N] (experts of the first N layers in RAM) [--table-on ram|nvme] (n-gram / PLE / Engram table)"
-      echo "       drafting:  [--lookup] also draft from the prompt (n-gram lookup) before MTP; lossless, helps code/agent edits"
+      echo "       drafting:  [--spec-type draft-mtp|draft-dflash2|draft-dflash|draft-dspark] [--lookup] (auto-detects *dflash2* GGUFs)"
       echo "       kernels:   [--opt-all] enable all opt-in Flash-Next / DeepSeek-V4.1 Volta kernels (run scripts/verify.sh --profile qwen4 first)"
       exit 0 ;;
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
@@ -87,6 +94,7 @@ if [ "$PLAN" -eq 1 ]; then
   PLAN_ARGS=(--format flags --gpus auto --power-limit "${PL:-0}")
   [ -n "$CTX" ] && PLAN_ARGS+=(--ctx "$CTX")
   [ -n "$KV_TYPE" ] && PLAN_ARGS+=(--kv-type "$KV_TYPE")
+  [ -n "$BALANCE" ] && PLAN_ARGS+=(--balance "$BALANCE")
   if [ -n "$MODEL_FILE" ]; then
     MP="$MODEL_FILE"; [ -f "$MP" ] || MP="$REPO_DIR/models/$MODEL_FILE"
     PLAN_ARGS+=(--gguf "$MP")
@@ -175,23 +183,47 @@ if [ -n "$DRAFT_FILE" ] && [ "$DRAFT_FILE" != "none" ]; then
   [ -f "$DRAFT_PATH" ] || DRAFT_PATH="$REPO_DIR/models/$DRAFT_FILE"
   if [ -f "$DRAFT_PATH" ]; then
     if [ "$PROFILE" = "qwen4" ] || [ "$PROFILE" = "flashnext" ]; then
-      if [ -z "$DRAFT_UB" ] && [ "${CTX:-0}" -ge 262144 ]; then
-        DRAFT_UB=128
+      if [ -n "$SPEC_TYPE_ARG" ]; then
+        BASE_SPEC_TYPE="$SPEC_TYPE_ARG"
+      elif [[ "$(basename "$DRAFT_PATH" | tr '[:upper:]' '[:lower:]')" == *dflash2* ]]; then
+        BASE_SPEC_TYPE="draft-dflash2"
+      elif [[ "$(basename "$DRAFT_PATH" | tr '[:upper:]' '[:lower:]')" == *dflash* ]]; then
+        BASE_SPEC_TYPE="draft-dflash"
+      else
+        BASE_SPEC_TYPE="draft-mtp"
       fi
-      SPEC_TYPE="draft-mtp"
+      SPEC_TYPE="$BASE_SPEC_TYPE"
       # --lookup: try a prompt n-gram match first (long verbatim continuations: code edits, quoting the context),
-      # fall back to the MTP head. Every drafted token is checked by the target, so the output is unchanged.
-      [ "$LOOKUP" -eq 1 ] && SPEC_TYPE="ngram-mod,draft-mtp"
-      DRAFT_ARGS=(
-        -md "$DRAFT_PATH"
-        --spec-type "$SPEC_TYPE"
-        --spec-draft-n-max "$NMAX"
-        --spec-draft-ngl 999
-        --spec-draft-type-k "$KV_TYPE"
-        --spec-draft-type-v "$KV_TYPE"
-      )
-      if [ -n "$DRAFT_UB" ]; then
-        DRAFT_ARGS+=(--spec-draft-n-ubatch "$DRAFT_UB")
+      # fall back to the drafter. Every drafted token is checked by the target, so the output is unchanged.
+      [ "$LOOKUP" -eq 1 ] && SPEC_TYPE="ngram-mod,$BASE_SPEC_TYPE"
+      if [ "$BASE_SPEC_TYPE" = "draft-dflash2" ] || [ "$BASE_SPEC_TYPE" = "draft-dflash" ]; then
+        DRAFT_ARGS=(
+          -md "$DRAFT_PATH"
+          --spec-type "$SPEC_TYPE"
+          --spec-draft-ngl 999
+          --spec-draft-type-k f16
+          --spec-draft-type-v f16
+          --spec-draft-sampling probabilistic
+        )
+        # Let DFlash2 default to its GGUF block_size - 1 unless --n-max was passed explicitly.
+        if [ "$NMAX_SET" -eq 1 ] && [ -n "$NMAX" ]; then
+          DRAFT_ARGS+=(--spec-draft-n-max "$NMAX")
+        fi
+      else
+        if [ -z "$DRAFT_UB" ] && [ "${CTX:-0}" -ge 262144 ]; then
+          DRAFT_UB=128
+        fi
+        DRAFT_ARGS=(
+          -md "$DRAFT_PATH"
+          --spec-type "$SPEC_TYPE"
+          --spec-draft-n-max "$NMAX"
+          --spec-draft-ngl 999
+          --spec-draft-type-k "$KV_TYPE"
+          --spec-draft-type-v "$KV_TYPE"
+        )
+        if [ -n "$DRAFT_UB" ]; then
+          DRAFT_ARGS+=(--spec-draft-n-ubatch "$DRAFT_UB")
+        fi
       fi
     elif [ "$PROFILE" = "deepseek41" ]; then
       # DeepSeek-V4.1-Flash-1214 native DSpark drafter (dspark_block_size=5, Markov head).
@@ -256,13 +288,23 @@ fi
 # (scripts/parity.py) passes on the split, start with them off. LLAMA_SM70_TP_SAFE=0 keeps them on;
 # any flag you set yourself wins.
 if [ "$SPLIT_MODE" = "tensor" ] && [ "${LLAMA_SM70_TP_SAFE:-1}" != "0" ]; then
-  for v in LLAMA_SM70_FUSED_TOPK_SPARSE_FA LLAMA_SM70_FUSED_INDEXER_GATHER LLAMA_SM70_FUSED_ROUTER_TOPK \
-           LLAMA_SM70_FUSED_ROUTER_TOPK_512 LLAMA_SM70_FAST_TOPK_384 \
-           LLAMA_SM70_FUSED_ADD_RMS LLAMA_SM70_DUAL_NORM_SCALE LLAMA_SM70_HC_VEC4 LLAMA_SM70_HC_UP_HMMA LLAMA_SM70_HC_UP_EXT LLAMA_SM70_GDN_PREP \
-           LLAMA_SM70_PF_ACT_CACHE LLAMA_SM70_GATED_F16_OUT LLAMA_SM70_GPU_KPOOL; do
-    export "$v=${!v:-0}"
-  done
-  echo "[tensor split] v100fast graph fusions off until parity is checked (LLAMA_SM70_TP_SAFE=0 to keep them)" >&2
+  if [ "$OPT_ALL" -eq 1 ]; then
+    # Keep 100% single-device local QSA/norm/HC/router/delta-kpool fusions ON so 256K-500K TP decode avoids
+    # dense mask scans, F32 indexer gathers, and 7 MB/step PCIe k-pool copies; only guard act-cache / f16-out / 384-topk.
+    for v in LLAMA_SM70_FUSED_ROUTER_TOPK LLAMA_SM70_FAST_TOPK_384 \
+             LLAMA_SM70_PF_ACT_CACHE LLAMA_SM70_GATED_F16_OUT; do
+      export "$v=${!v:-0}"
+    done
+    echo "[tensor split + opt-all] local QSA/norm/HC/router-512/delta-kpool fusions ON for 256K-500K decode (LLAMA_SM70_TP_SAFE=0 for all)" >&2
+  else
+    for v in LLAMA_SM70_FUSED_TOPK_SPARSE_FA LLAMA_SM70_FUSED_INDEXER_GATHER LLAMA_SM70_FUSED_ROUTER_TOPK \
+             LLAMA_SM70_FUSED_ROUTER_TOPK_512 LLAMA_SM70_FAST_TOPK_384 \
+             LLAMA_SM70_FUSED_ADD_RMS LLAMA_SM70_DUAL_NORM_SCALE LLAMA_SM70_HC_VEC4 LLAMA_SM70_HC_UP_HMMA LLAMA_SM70_HC_UP_EXT LLAMA_SM70_GDN_PREP \
+             LLAMA_SM70_PF_ACT_CACHE LLAMA_SM70_GATED_F16_OUT LLAMA_SM70_GPU_KPOOL; do
+      export "$v=${!v:-0}"
+    done
+    echo "[tensor split] v100fast graph fusions off until parity is checked (LLAMA_SM70_TP_SAFE=0 to keep them)" >&2
+  fi
 fi
 
 if [ "$STOCK" -eq 0 ]; then
@@ -343,6 +385,13 @@ if [ "$STOCK" -eq 0 ]; then
     export LLAMA_SM70_HC_UP_EXT="${LLAMA_SM70_HC_UP_EXT:-$OPT_DEF}"
     export LLAMA_SM70_DUAL_NORM_SCALE="${LLAMA_SM70_DUAL_NORM_SCALE:-$OPT_DEF}"
     export LLAMA_SM70_MMVF_VEC4_F16="${LLAMA_SM70_MMVF_VEC4_F16:-$OPT_DEF}"
+    export LLAMA_SM70_GDN_ZERO_TAIL="${LLAMA_SM70_GDN_ZERO_TAIL:-$OPT_DEF}"
+    export LLAMA_SM70_NO_GATE_CONT="${LLAMA_SM70_NO_GATE_CONT:-$OPT_DEF}"
+    export LLAMA_SM70_PIPELINE_PREFILL="${LLAMA_SM70_PIPELINE_PREFILL:-$OPT_DEF}"
+    export LLAMA_SM70_AR_NGPU="${LLAMA_SM70_AR_NGPU:-$OPT_DEF}"
+    export LLAMA_SM70_AR_P2P="${LLAMA_SM70_AR_P2P:-$OPT_DEF}"
+    export LLAMA_SM70_TP_FFN_FINE="${LLAMA_SM70_TP_FFN_FINE:-$OPT_DEF}"
+    export LLAMA_SM70_FAST_Q8_LMHEAD_EXT="${LLAMA_SM70_FAST_Q8_LMHEAD_EXT:-$OPT_DEF}"
     export LLAMA_SM70_INDEXER_MULTIHEAD_HMMA="${LLAMA_SM70_INDEXER_MULTIHEAD_HMMA:-$OPT_DEF}"
     export LLAMA_SM70_ENGRAM_HOST="${LLAMA_SM70_ENGRAM_HOST:-$OPT_DEF}"
     export LLAMA_SM70_QSA_CHUNK_PREFILL="${LLAMA_SM70_QSA_CHUNK_PREFILL:-$OPT_DEF}"
@@ -373,8 +422,10 @@ fi
 
 EXTRA_ARGS=()
 if [ "$PROFILE" = "qwen4" ] || [ "$PROFILE" = "flashnext" ] || [ "$PROFILE" = "deepseek41" ]; then
-  # Keep the n-gram / PLE / Engram token table lazy-mmap'd on CPU (zero VRAM cost, a few rows per token)
-  EXTRA_ARGS+=(--load-mode mmap --lazy-mode on -ot "per_layer_token_embd|ngram|engram=CPU" -t "${THREADS:-4}")
+  # Keep the n-gram / PLE / Engram token table lazy-mmap'd on CPU (zero VRAM cost, a few rows per token).
+  # Use more batch threads (-tb) during prefill for faster CPU embedding/n-gram gather while keeping -t low for decode.
+  TB_VAL="${THREADS_BATCH:-8}"
+  EXTRA_ARGS+=(--load-mode mmap --lazy-mode on -ot "per_layer_token_embd|ngram|engram=CPU" -t "${THREADS:-4}" -tb "$TB_VAL")
 fi
 if [ -n "$SPLIT_MODE" ]; then
   [[ "$SPLIT_MODE" =~ ^(none|layer|row|tensor)$ ]] || { echo "--split-mode: none, layer, row or tensor" >&2; exit 1; }
@@ -394,12 +445,25 @@ if [ -n "$API_KEY_FILE" ]; then
   EXTRA_ARGS+=(--api-key-file "$API_KEY_FILE")
 fi
 
+# Multi-GPU layer split: default logical batch (-b) to 8x ubatch (8192..16384) so multiple ubatches
+# flow through the pipeline per llama_decode() instead of draining the pipeline every 2048 tokens.
+if [ -z "$BATCH" ]; then
+  if [ "$SPLIT_MODE" = "layer" ] && [[ "$GPUS" == *,* ]] && [ -z "$N_CPU_MOE" ]; then
+    BATCH=$(( UB * 8 ))
+    [ "$BATCH" -lt 8192 ] && BATCH=8192
+    [ "$BATCH" -gt 16384 ] && BATCH=16384
+  else
+    BATCH=2048
+  fi
+fi
+[ "$BATCH" -lt "$UB" ] && BATCH="$UB"
+
 CMD=(
   "$BIN"
   -m "$MODEL_PATH"
   -ngl 999 -c "$CTX" -np 1 -fa on
   -ctk "$KV_TYPE" -ctv "$KV_TYPE"
-  -b 2048 -ub "$UB"
+  -b "$BATCH" -ub "$UB"
   --jinja --metrics --fit off
   --host "$HOST" --port "$PORT"
   --alias "$ALIAS"
