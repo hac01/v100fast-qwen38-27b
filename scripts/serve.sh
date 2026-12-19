@@ -28,9 +28,15 @@ DRAFT_UB="${DRAFT_UB:-}"
 BALANCE="${BALANCE:-}"
 CRAM="${CRAM:-}"
 CKPT="${CKPT:-8}"
+NP="${NP:-1}"
+NP_SET=0
+HIGH_CONCURRENCY=0
 NMAX="${NMAX:-}"
 NMAX_SET=0
+NGRAM_MAX="${NGRAM_MAX:-}"
+NGRAM_MATCH="${NGRAM_MATCH:-}"
 SPEC_TYPE_ARG="${SPEC_TYPE_ARG:-}"
+MTP_MODE="${MTP_MODE:-auto}"
 PL="${PL:-220}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8080}"
@@ -56,7 +62,7 @@ while [ $# -gt 0 ]; do
     --kv-type)       KV_TYPE="$2"; shift 2 ;;
     --background|-d) BACKGROUND=1; shift ;;
     --model-path)    MODEL_FILE="$2"; shift 2 ;;
-    --draft-path)    DRAFT_FILE="$2"; shift 2 ;;
+    --draft-path|--mtp-model) DRAFT_FILE="$2"; shift 2 ;;
     --ctx)           CTX="$2"; shift 2 ;;
     --batch|-b)      BATCH="$2"; shift 2 ;;
     --ub)            UB="$2"; shift 2 ;;
@@ -65,6 +71,9 @@ while [ $# -gt 0 ]; do
     --n-max)         NMAX="$2"; NMAX_SET=1; shift 2 ;;
     --spec-type)     SPEC_TYPE_ARG="$2"; shift 2 ;;
     --cache-ram)     CRAM="$2"; shift 2 ;;
+    --ctx-checkpoints) CKPT="$2"; shift 2 ;;
+    --np)            NP="$2"; NP_SET=1; shift 2 ;;
+    --high-concurrency) HIGH_CONCURRENCY=1; shift ;;
     --host)          HOST="$2"; shift 2 ;;
     --port)          PORT="$2"; shift 2 ;;
     --alias)         ALIAS="$2"; shift 2 ;;
@@ -78,12 +87,17 @@ while [ $# -gt 0 ]; do
     --n-cpu-moe)     N_CPU_MOE="$2"; shift 2 ;;
     --table-on)      TABLE_ON="$2"; shift 2 ;;
     --lookup)        LOOKUP=1; shift ;;
+    --lookup-wide)   LOOKUP=1; NGRAM_MAX="${NGRAM_MAX:-127}"; NGRAM_MATCH="${NGRAM_MATCH:-16}"; shift ;;
+    --ngram-max)     NGRAM_MAX="$2"; shift 2 ;;
+    --ngram-match)   NGRAM_MATCH="$2"; shift 2 ;;
+    --mtp)           MTP_MODE="on"; shift ;;
+    --no-mtp)        MTP_MODE="off"; shift ;;
     --opt-all)       OPT_ALL=1; shift ;;
     -h|--help)
-      echo "Usage: $0 [--profile qwen38|qwen4|flashnext|deepseek41] [--stock] [--opt-all] [--background] [--host 127.0.0.1] [--port 8080] [--ctx N] [--batch N] [--ub N] [--draft-ub N] [--kv-type f16|q8_0] [--model-path FILE] [--draft-path FILE|none] [--cache-ram MB] [--power-limit W]"
+      echo "Usage: $0 [--profile qwen38|qwen4|flashnext|deepseek41|nemochonk|nemochonk-nano|nemochonk-flash] [--stock] [--opt-all] [--background] [--host 127.0.0.1] [--port 8080] [--ctx N] [--batch N] [--ub N] [--draft-ub N] [--np N] [--high-concurrency] [--kv-type f16|q8_0] [--model-path FILE] [--draft-path FILE|none] [--cache-ram MB] [--ctx-checkpoints N] [--power-limit W]"
       echo "       multi-GPU: [--gpus 3,2,1,0] [--split-mode layer|tensor] [--tensor-split 8,8,8,17] [--draft-device CUDA3] [--plan] [--balance vram|prefill]"
       echo "       offload:   [--n-cpu-moe N] (experts of the first N layers in RAM) [--table-on ram|nvme] (n-gram / PLE / Engram table)"
-      echo "       drafting:  [--spec-type draft-mtp|draft-dflash2|draft-dflash|draft-dspark] [--lookup] (auto-detects *dflash2* GGUFs)"
+      echo "       drafting:  [--spec-type draft-mtp|draft-dflash2|draft-dflash|draft-dspark] [--mtp-model FILE] [--mtp|--no-mtp] [--lookup] [--lookup-wide] [--ngram-max 127] [--ngram-match 16]"
       echo "       kernels:   [--opt-all] enable all opt-in Flash-Next / DeepSeek-V4.1 Volta kernels (run scripts/verify.sh --profile qwen4 first)"
       exit 0 ;;
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
@@ -100,9 +114,11 @@ if [ "$PLAN" -eq 1 ]; then
     PLAN_ARGS+=(--gguf "$MP")
   else
     case "$PROFILE" in
-      qwen4)      PLAN_ARGS+=(--model qwen4-35b-a3b) ;;
-      qwen38)     PLAN_ARGS+=(--model qwen38-27b) ;;
-      deepseek41) PLAN_ARGS+=(--model deepseek-v4.1-flash) ;;
+      qwen4)           PLAN_ARGS+=(--model qwen4-35b-a3b) ;;
+      qwen38)          PLAN_ARGS+=(--model qwen38-27b) ;;
+      deepseek41)      PLAN_ARGS+=(--model deepseek-v4.1-flash) ;;
+      nemochonk-nano)  PLAN_ARGS+=(--model nemochonk-nano-95b) ;;
+      nemochonk-flash) PLAN_ARGS+=(--model nemochonk-flash-422b) ;;
       *) echo "--plan with --profile $PROFILE needs --model-path" >&2; exit 1 ;;
     esac
   fi
@@ -147,6 +163,11 @@ case "$PROFILE" in
     ALIAS="${ALIAS:-qwen3.8-flash-next}"
     KV_TYPE="${KV_TYPE:-f16}"
     TABLE_ON="${TABLE_ON:-ram}"
+if [ "$HIGH_CONCURRENCY" -eq 1 ]; then
+  [ "$NP_SET" -eq 0 ] && NP=128
+  CRAM=0
+  CKPT=0
+fi
     ENGINE_SUBDIR=$([ "$STOCK" -eq 1 ] && echo "engine-qwen4-stock" || echo "engine-qwen4")
     ;;
   deepseek41)
@@ -163,12 +184,36 @@ case "$PROFILE" in
     TABLE_ON="${TABLE_ON:-nvme}"
     ENGINE_SUBDIR=$([ "$STOCK" -eq 1 ] && echo "engine-qwen4-stock" || echo "engine-qwen4")
     ;;
+  nemochonk|nemochonk-nano|nemochonk-flash)
+    # Mistral 5 NemoChonk (Nano-95B-A7B & Flash-422B-A24B): MXFP4 512E top-10 MoE, clamped ReLU^2,
+    # 3-stream wide residual, 3-Householder GDP (H=24 Nano / H=40 Flash), sparse MQA (D=256, GQA=16/32)
+    # with 4H/8H FP8 Lightning Indexer, built-in 3-token MTP, 1M native context (f16 KV = 12 KB/tok!).
+    [ -n "$MODEL_FILE" ] || { echo "--profile $PROFILE needs --model-path (first .gguf shard)" >&2; exit 1; }
+    DRAFT_FILE="${DRAFT_FILE:-none}"
+    CTX="${CTX:-262144}"
+    CRAM="${CRAM:-4096}"
+    NMAX="${NMAX:-3}"
+    if [ "$PROFILE" = "nemochonk-flash" ]; then
+      ALIAS="${ALIAS:-nemochonk-flash-422b}"
+    elif [ "$PROFILE" = "nemochonk-nano" ]; then
+      ALIAS="${ALIAS:-nemochonk-nano-95b}"
+    else
+      ALIAS="${ALIAS:-nemochonk}"
+    fi
+    KV_TYPE="${KV_TYPE:-f16}"
+    ENGINE_SUBDIR=$([ "$STOCK" -eq 1 ] && echo "engine-nemochonk-stock" || echo "engine-nemochonk")
+    ;;
   *)
-    echo "Unknown --profile '$PROFILE' (expected: qwen38, qwen4, flashnext, deepseek41)" >&2
+    echo "Unknown --profile '$PROFILE' (expected: qwen38, qwen4, flashnext, deepseek41, nemochonk, nemochonk-nano, nemochonk-flash)" >&2
     exit 1
     ;;
 esac
 TABLE_ON="${TABLE_ON:-ram}"
+if [ "$HIGH_CONCURRENCY" -eq 1 ]; then
+  [ "$NP_SET" -eq 0 ] && NP=128
+  CRAM=0
+  CKPT=0
+fi
 
 BIN="${BIN_OVERRIDE:-$REPO_DIR/$ENGINE_SUBDIR/build/bin/llama-server}"
 [ -x "$BIN" ] || { echo "Missing $BIN — run scripts/build.sh --profile $PROFILE first." >&2; exit 1; }
@@ -178,11 +223,30 @@ MODEL_PATH="$MODEL_FILE"
 [ -f "$MODEL_PATH" ] || { echo "Target model not found: $MODEL_PATH" >&2; exit 1; }
 
 DRAFT_ARGS=()
+# Auto-discover Unsloth sidecar MTP file (e.g. mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf) next to or one dir above MODEL_PATH.
+if [ -z "$DRAFT_FILE" ] && [ "$MTP_MODE" != "off" ] && \
+   { [ "$PROFILE" = "nemochonk" ] || [ "$PROFILE" = "nemochonk-nano" ] || [ "$PROFILE" = "nemochonk-flash" ]; }; then
+  MODEL_DIR="$(dirname "$MODEL_PATH")"
+  PARENT_DIR="$(dirname "$MODEL_DIR")"
+  for cand in \
+      "$MODEL_DIR"/mtp-*NemoChonk*Q8_0.gguf \
+      "$PARENT_DIR"/mtp-*NemoChonk*Q8_0.gguf \
+      "$MODEL_DIR"/mtp-*nemochonk*.gguf \
+      "$PARENT_DIR"/mtp-*nemochonk*.gguf \
+      "$MODEL_DIR"/mtp/mtp-*NemoChonk*.gguf \
+      "$PARENT_DIR"/mtp/mtp-*NemoChonk*.gguf; do
+    if [ -f "$cand" ]; then
+      DRAFT_FILE="$cand"
+      echo "[nemochonk] auto-detected sidecar MTP drafter: $DRAFT_FILE" >&2
+      break
+    fi
+  done
+fi
 if [ -n "$DRAFT_FILE" ] && [ "$DRAFT_FILE" != "none" ]; then
   DRAFT_PATH="$DRAFT_FILE"
   [ -f "$DRAFT_PATH" ] || DRAFT_PATH="$REPO_DIR/models/$DRAFT_FILE"
   if [ -f "$DRAFT_PATH" ]; then
-    if [ "$PROFILE" = "qwen4" ] || [ "$PROFILE" = "flashnext" ]; then
+    if [ "$PROFILE" = "qwen4" ] || [ "$PROFILE" = "flashnext" ] || [ "$PROFILE" = "nemochonk" ] || [ "$PROFILE" = "nemochonk-nano" ] || [ "$PROFILE" = "nemochonk-flash" ]; then
       if [ -n "$SPEC_TYPE_ARG" ]; then
         BASE_SPEC_TYPE="$SPEC_TYPE_ARG"
       elif [[ "$(basename "$DRAFT_PATH" | tr '[:upper:]' '[:lower:]')" == *dflash2* ]]; then
@@ -256,9 +320,59 @@ if [ -n "$DRAFT_FILE" ] && [ "$DRAFT_FILE" != "none" ]; then
     echo "[warn] Drafter not found at $DRAFT_PATH; launching without speculative drafting." >&2
   fi
 fi
-# No drafter model (Flash-Next without an MTP file, or --draft-path none): prompt lookup still works on its own.
-if [ "$LOOKUP" -eq 1 ] && [ "${#DRAFT_ARGS[@]}" -eq 0 ] && [ "$PROFILE" != "qwen38" ]; then
-  DRAFT_ARGS=(--spec-type ngram-mod)
+# No drafter model (Flash-Next without an MTP file, NemoChonk built-in MTP, or --draft-path none):
+if [ "${#DRAFT_ARGS[@]}" -eq 0 ] && [ "$PROFILE" != "qwen38" ]; then
+  if [ -n "$SPEC_TYPE_ARG" ]; then
+    DRAFT_ARGS=(--spec-type "$SPEC_TYPE_ARG")
+    [ -n "$NMAX" ] && DRAFT_ARGS+=(--spec-draft-n-max "$NMAX")
+  elif [ "$PROFILE" = "nemochonk" ] || [ "$PROFILE" = "nemochonk-nano" ] || [ "$PROFILE" = "nemochonk-flash" ]; then
+    USE_BUILTIN_MTP=0
+    if [ "$MTP_MODE" = "on" ]; then
+      USE_BUILTIN_MTP=1
+    elif [ "$MTP_MODE" = "auto" ] && command -v python3 >/dev/null 2>&1; then
+      if python3 -c "
+import sys, struct
+with open(sys.argv[1], 'rb') as f:
+    if f.read(4) != b'GGUF': sys.exit(1)
+    ver = struct.unpack('<I', f.read(4))[0]
+    nt, nkv = struct.unpack('<QQ', f.read(16))
+    sizes = {0:1,1:1,2:2,3:2,4:4,5:4,6:4,7:1,10:8,11:8,12:8}
+    def skip_val(t):
+        if t in sizes: f.seek(sizes[t], 1)
+        elif t == 8: f.seek(struct.unpack('<Q', f.read(8))[0], 1)
+        elif t == 9:
+            et, ln = struct.unpack('<IQ', f.read(12))
+            if et in sizes: f.seek(sizes[et]*ln, 1)
+            else:
+                for _ in range(ln): skip_val(et)
+        else: sys.exit(1)
+    for _ in range(nkv):
+        kl = struct.unpack('<Q', f.read(8))[0]
+        k = f.read(kl).decode('utf-8', 'ignore')
+        vt = struct.unpack('<I', f.read(4))[0]
+        if k.endswith('.nextn_predict_layers') and vt in (4,5):
+            v = struct.unpack('<I' if vt==4 else '<i', f.read(4))[0]
+            sys.exit(0 if v > 0 else 1)
+        skip_val(vt)
+sys.exit(1)
+" "$MODEL_PATH" 2>/dev/null; then
+        USE_BUILTIN_MTP=1
+      fi
+    fi
+    if [ "$USE_BUILTIN_MTP" -eq 1 ]; then
+      SPEC_TYPE="draft-mtp"
+      [ "$LOOKUP" -eq 1 ] && SPEC_TYPE="ngram-mod,draft-mtp"
+      DRAFT_ARGS=(--spec-type "$SPEC_TYPE" --spec-draft-n-max "${NMAX:-3}")
+    elif [ "$LOOKUP" -eq 1 ]; then
+      DRAFT_ARGS=(--spec-type ngram-mod)
+    fi
+  elif [ "$LOOKUP" -eq 1 ]; then
+    DRAFT_ARGS=(--spec-type ngram-mod)
+  fi
+fi
+if [ "$LOOKUP" -eq 1 ] && [ "${#DRAFT_ARGS[@]}" -gt 0 ]; then
+  [ -n "$NGRAM_MAX" ]   && DRAFT_ARGS+=(--spec-ngram-mod-n-max "$NGRAM_MAX")
+  [ -n "$NGRAM_MATCH" ] && DRAFT_ARGS+=(--spec-ngram-mod-n-match "$NGRAM_MATCH")
 fi
 
 # Several cards: number them the way nvidia-smi does, in the order given (llama.cpp puts the
@@ -299,6 +413,7 @@ if [ "$SPLIT_MODE" = "tensor" ] && [ "${LLAMA_SM70_TP_SAFE:-1}" != "0" ]; then
   else
     for v in LLAMA_SM70_FUSED_TOPK_SPARSE_FA LLAMA_SM70_FUSED_INDEXER_GATHER LLAMA_SM70_FUSED_ROUTER_TOPK \
              LLAMA_SM70_FUSED_ROUTER_TOPK_512 LLAMA_SM70_FAST_TOPK_384 \
+             LLAMA_SM70_WIDE_RES LLAMA_SM70_MAMBA2_GNORM LLAMA_SM70_RELU_SQR_CLAMP LLAMA_SM70_GDN_HALF_V LLAMA_SM70_GDP_GATE_CLAMP \
              LLAMA_SM70_FUSED_ADD_RMS LLAMA_SM70_DUAL_NORM_SCALE LLAMA_SM70_HC_VEC4 LLAMA_SM70_HC_UP_HMMA LLAMA_SM70_HC_UP_EXT LLAMA_SM70_GDN_PREP \
              LLAMA_SM70_PF_ACT_CACHE LLAMA_SM70_GATED_F16_OUT LLAMA_SM70_GPU_KPOOL; do
       export "$v=${!v:-0}"
@@ -308,7 +423,59 @@ if [ "$SPLIT_MODE" = "tensor" ] && [ "${LLAMA_SM70_TP_SAFE:-1}" != "0" ]; then
 fi
 
 if [ "$STOCK" -eq 0 ]; then
-  if [ "$PROFILE" = "qwen4" ] || [ "$PROFILE" = "flashnext" ] || [ "$PROFILE" = "deepseek41" ]; then
+  if [ "$PROFILE" = "nemochonk" ] || [ "$PROFILE" = "nemochonk-nano" ] || [ "$PROFILE" = "nemochonk-flash" ]; then
+    # NemoChonk (Nano-95B & Flash-422B) Volta sm_70 optimization flags (all strictly lossless; override any to 0 to disable)
+    export LLAMA_SM70_MOE_HMMA="${LLAMA_SM70_MOE_HMMA:-1}"
+    export LLAMA_SM70_MOE_HMMA_LOWM="${LLAMA_SM70_MOE_HMMA_LOWM:-1}"
+    export LLAMA_SM70_MOE_HMMA_MXFP4="${LLAMA_SM70_MOE_HMMA_MXFP4:-1}"
+    export LLAMA_SM70_MOE_HMMA_EXT="${LLAMA_SM70_MOE_HMMA_EXT:-1}"
+    export LLAMA_SM70_MOE_DEDUP="${LLAMA_SM70_MOE_DEDUP:-1}"
+    export LLAMA_SM70_MOE_DEDUP_EXT="${LLAMA_SM70_MOE_DEDUP_EXT:-1}"
+    export LLAMA_SM70_MOE_REDUCE_ANYK="${LLAMA_SM70_MOE_REDUCE_ANYK:-1}"
+    export LLAMA_SM70_RELU_SQR_CLAMP="${LLAMA_SM70_RELU_SQR_CLAMP:-1}"
+    export LLAMA_SM70_WIDE_RES="${LLAMA_SM70_WIDE_RES:-1}"
+    export LLAMA_SM70_MAMBA2_GNORM="${LLAMA_SM70_MAMBA2_GNORM:-1}"
+    export LLAMA_SM70_GDP_GATE_CLAMP="${LLAMA_SM70_GDP_GATE_CLAMP:-1}"
+    export LLAMA_SM70_DIRECT_SSM_CONV_WIDE="${LLAMA_SM70_DIRECT_SSM_CONV_WIDE:-1}"
+    export LLAMA_SM70_FAST_TOPK_512="${LLAMA_SM70_FAST_TOPK_512:-1}"
+    export LLAMA_SM70_FUSED_ROUTER_TOPK_512="${LLAMA_SM70_FUSED_ROUTER_TOPK_512:-1}"
+    export LLAMA_SM70_INDEXER_HMMA="${LLAMA_SM70_INDEXER_HMMA:-1}"
+    export LLAMA_SM70_INDEXER_DECODE_HMMA="${LLAMA_SM70_INDEXER_DECODE_HMMA:-1}"
+    export LLAMA_SM70_INDEXER_MULTIHEAD_HMMA="${LLAMA_SM70_INDEXER_MULTIHEAD_HMMA:-1}"
+    export LLAMA_SM70_FAST_TOPK_1CTA="${LLAMA_SM70_FAST_TOPK_1CTA:-1}"
+    export LLAMA_SM70_FAST_TOPK_DECODE="${LLAMA_SM70_FAST_TOPK_DECODE:-1}"
+    export LLAMA_SM70_QSA_FA="${LLAMA_SM70_QSA_FA:-1}"
+    export LLAMA_SM70_QSA_FA_ANY_GQA="${LLAMA_SM70_QSA_FA_ANY_GQA:-1}"
+    export LLAMA_SM70_QSA_FA_1Q="${LLAMA_SM70_QSA_FA_1Q:-1}"
+    export LLAMA_SM70_FUSED_TOPK_SPARSE_FA="${LLAMA_SM70_FUSED_TOPK_SPARSE_FA:-1}"
+    export LLAMA_SM70_FAST_SPARSE_COMPACT="${LLAMA_SM70_FAST_SPARSE_COMPACT:-1}"
+    export LLAMA_SM70_GDN_CHUNK="${LLAMA_SM70_GDN_CHUNK:-1}"
+    export LLAMA_SM70_GDN_CHUNK_SPEC="${LLAMA_SM70_GDN_CHUNK_SPEC:-1}"
+    export LLAMA_SM70_GDN_H24="${LLAMA_SM70_GDN_H24:-1}"
+    export LLAMA_SM70_GDN_H40="${LLAMA_SM70_GDN_H40:-1}"
+    export LLAMA_SM70_GDN_ZERO_TAIL="${LLAMA_SM70_GDN_ZERO_TAIL:-1}"
+    export LLAMA_SM70_GDN_HALF_V="${LLAMA_SM70_GDN_HALF_V:-1}"
+    export LLAMA_SM70_MMVF_VEC4="${LLAMA_SM70_MMVF_VEC4:-1}"
+    export LLAMA_SM70_MMVF_VEC4_F16="${LLAMA_SM70_MMVF_VEC4_F16:-1}"
+    export LLAMA_SM70_SKINNY_3CTA="${LLAMA_SM70_SKINNY_3CTA:-1}"
+    export LLAMA_SM70_SKINNY_GNT_3CTA="${LLAMA_SM70_SKINNY_GNT_3CTA:-1}"
+    export LLAMA_SM70_SKINNY_WAVEFIX="${LLAMA_SM70_SKINNY_WAVEFIX:-1}"
+    export LLAMA_SM70_SKINNY_80SM="${LLAMA_SM70_SKINNY_80SM:-1}"
+    export LLAMA_SM70_SKINNY_N12288="${LLAMA_SM70_SKINNY_N12288:-1}"
+    export LLAMA_SM70_Q8_LM_HEAD="${LLAMA_SM70_Q8_LM_HEAD:-1}"
+    export LLAMA_SM70_Q8_SMALL_N64="${LLAMA_SM70_Q8_SMALL_N64:-1}"
+    export LLAMA_SM70_Q8_SPLITK_CTA="${LLAMA_SM70_Q8_SPLITK_CTA:-1}"
+    export LLAMA_SM70_FAST_Q8_LMHEAD="${LLAMA_SM70_FAST_Q8_LMHEAD:-1}"
+    export LLAMA_SM70_FAST_Q8_LMHEAD_EXT="${LLAMA_SM70_FAST_Q8_LMHEAD_EXT:-1}"
+    export LLAMA_SM70_BF16_AS_F16="${LLAMA_SM70_BF16_AS_F16:-1}"
+    export LLAMA_SM70_MULTI_GRAPH="${LLAMA_SM70_MULTI_GRAPH:-1}"
+    export LLAMA_SM70_AR_NGPU="${LLAMA_SM70_AR_NGPU:-1}"
+    export LLAMA_SM70_AR_P2P="${LLAMA_SM70_AR_P2P:-1}"
+    export LLAMA_SM70_TP_FFN_FINE="${LLAMA_SM70_TP_FFN_FINE:-1}"
+    export LLAMA_SM70_PF_ACT_CACHE="${LLAMA_SM70_PF_ACT_CACHE:-1}"
+    export LLAMA_SM70_ASYNC_SET="${LLAMA_SM70_ASYNC_SET:-1}"
+    export LLAMA_SM70_FAST_D2H="${LLAMA_SM70_FAST_D2H:-1}"
+  elif [ "$PROFILE" = "qwen4" ] || [ "$PROFILE" = "flashnext" ] || [ "$PROFILE" = "deepseek41" ]; then
     # Qwen4-family Volta sm_70 optimization flags (all strictly lossless; override any to 0 to disable)
     export LLAMA_SM70_SPARSE_FA="${LLAMA_SM70_SPARSE_FA:-1}"
     export LLAMA_SM70_SPARSE_FA_MIN_KV="${LLAMA_SM70_SPARSE_FA_MIN_KV:-4096}"
@@ -318,11 +485,17 @@ if [ "$STOCK" -eq 0 ]; then
     export LLAMA_SM70_INDEXER_HMMA="${LLAMA_SM70_INDEXER_HMMA:-1}"
     export LLAMA_SM70_FAST_IM2COL="${LLAMA_SM70_FAST_IM2COL:-1}"
     export LLAMA_SM70_MOE_HMMA="${LLAMA_SM70_MOE_HMMA:-1}"
+    export LLAMA_SM70_MOE_HMMA_LOWM="${LLAMA_SM70_MOE_HMMA_LOWM:-1}"
+    export LLAMA_SM70_MOE_HMMA_NVFP4="${LLAMA_SM70_MOE_HMMA_NVFP4:-1}"
+    export LLAMA_SM70_MOE_DEDUP_NVFP4="${LLAMA_SM70_MOE_DEDUP_NVFP4:-1}"
+    export LLAMA_SM70_NVFP4_TC="${LLAMA_SM70_NVFP4_TC:-1}"
     export LLAMA_SM70_HC_VEC4="${LLAMA_SM70_HC_VEC4:-1}"
     export LLAMA_SM70_GDN_CHUNK="${LLAMA_SM70_GDN_CHUNK:-1}"
+    export LLAMA_SM70_GDN_CHUNK_SPEC="${LLAMA_SM70_GDN_CHUNK_SPEC:-1}"
     export LLAMA_SM70_GDN_H32="${LLAMA_SM70_GDN_H32:-1}"
     export LLAMA_SM70_GDN_H48="${LLAMA_SM70_GDN_H48:-1}"
     export LLAMA_SM70_GDN_REPLAY="${LLAMA_SM70_GDN_REPLAY:-1}"
+    export LLAMA_SM70_GDN_ZERO_TAIL="${LLAMA_SM70_GDN_ZERO_TAIL:-1}"
     export LLAMA_SM70_DIRECT_SSM_CONV="${LLAMA_SM70_DIRECT_SSM_CONV:-1}"
     export LLAMA_SM70_DIRECT_SSM_PREFILL="${LLAMA_SM70_DIRECT_SSM_PREFILL:-1}"
     export LLAMA_SM70_FUSED_ADD_RMS="${LLAMA_SM70_FUSED_ADD_RMS:-1}"
@@ -385,7 +558,6 @@ if [ "$STOCK" -eq 0 ]; then
     export LLAMA_SM70_HC_UP_EXT="${LLAMA_SM70_HC_UP_EXT:-$OPT_DEF}"
     export LLAMA_SM70_DUAL_NORM_SCALE="${LLAMA_SM70_DUAL_NORM_SCALE:-$OPT_DEF}"
     export LLAMA_SM70_MMVF_VEC4_F16="${LLAMA_SM70_MMVF_VEC4_F16:-$OPT_DEF}"
-    export LLAMA_SM70_GDN_ZERO_TAIL="${LLAMA_SM70_GDN_ZERO_TAIL:-$OPT_DEF}"
     export LLAMA_SM70_NO_GATE_CONT="${LLAMA_SM70_NO_GATE_CONT:-$OPT_DEF}"
     export LLAMA_SM70_PIPELINE_PREFILL="${LLAMA_SM70_PIPELINE_PREFILL:-$OPT_DEF}"
     export LLAMA_SM70_AR_NGPU="${LLAMA_SM70_AR_NGPU:-$OPT_DEF}"
@@ -461,7 +633,7 @@ fi
 CMD=(
   "$BIN"
   -m "$MODEL_PATH"
-  -ngl 999 -c "$CTX" -np 1 -fa on
+  -ngl 999 -c "$CTX" -np "$NP" -fa on
   -ctk "$KV_TYPE" -ctv "$KV_TYPE"
   -b "$BATCH" -ub "$UB"
   --jinja --metrics --fit off

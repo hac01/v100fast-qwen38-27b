@@ -40,7 +40,7 @@
 //     staging was the largest sm70-side per-layer rounding source.
 //   * Rollback: env LLAMA_SM70_D256=0 forces the stock path.
 
-#include "common.cuh"
+#include "sm70-common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-sm70-d256-kernel.cuh"
 #include "fattn-sm70-d256-decode.cuh"

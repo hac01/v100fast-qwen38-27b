@@ -4,10 +4,12 @@
 # Profiles:
 #   qwen38 (default) — Ajay9o9/llama.cpp@4703b7d + patches/v100fast-stage9.patch + overlay/
 #   qwen4            — ggml-org/llama.cpp@7258196 (b13023) + patches/v100fast-qwen4.patch + overlay/
+#   nemochonk        — ggml-org/llama.cpp@775593b (PR #35028+#35052) + patches/v100fast-nemochonk.patch + overlay/
 #
 # Usage:
 #   scripts/build.sh                             # build qwen38 into ./engine
 #   scripts/build.sh --profile qwen4             # build qwen4 into ./engine-qwen4
+#   scripts/build.sh --profile nemochonk         # build nemochonk (Nano-95B & Flash-422B) into ./engine-nemochonk
 #   scripts/build.sh --profile qwen4 --stock     # build unpatched upstream baseline into ./engine-qwen4-stock
 #   scripts/build.sh [ENGINE_DIR]                # legacy positional arg (profile=qwen38)
 set -euo pipefail
@@ -25,7 +27,7 @@ while [ $# -gt 0 ]; do
     --stock)   STOCK=1; shift ;;
     --dir)     ENGINE_DIR="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: $0 [--profile qwen38|qwen4] [--stock] [--dir ENGINE_DIR]"
+      echo "Usage: $0 [--profile qwen38|qwen4|nemochonk] [--stock] [--dir ENGINE_DIR]"
       exit 0 ;;
     *)
       if [ -z "$ENGINE_DIR" ]; then
@@ -49,8 +51,14 @@ case "$PROFILE" in
     PATCH_FILE="$REPO_DIR/patches/v100fast-qwen4.patch"
     DEFAULT_DIR="$REPO_DIR/engine-qwen4"
     ;;
+  nemochonk|nemochonk-nano|nemochonk-flash)
+    BASE_REPO="https://github.com/ggml-org/llama.cpp.git"
+    BASE_COMMIT="775593b4b5dd531f7c80b028a4197d08a851a9a7"
+    PATCH_FILE="$REPO_DIR/patches/v100fast-nemochonk.patch"
+    DEFAULT_DIR="$REPO_DIR/engine-nemochonk"
+    ;;
   *)
-    echo "Unknown --profile '$PROFILE' (expected: qwen38, qwen4)" >&2
+    echo "Unknown --profile '$PROFILE' (expected: qwen38, qwen4, nemochonk)" >&2
     exit 1
     ;;
 esac

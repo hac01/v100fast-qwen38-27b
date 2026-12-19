@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include "common.cuh"
+#include "sm70-common.cuh"
 
 // ---- 1Cat fp8_qpn8_sm70.cu:39-50 (lane/column mapping, unchanged) ----
 

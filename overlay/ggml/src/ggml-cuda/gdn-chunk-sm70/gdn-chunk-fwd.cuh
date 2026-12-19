@@ -18,7 +18,7 @@ namespace gdn_chunk_sm70 {
 
 // HV_CT/HK_CT > 0 fix the head counts at compile time (the TP4 shape keeps its constant address
 // arithmetic); 0 takes them from Hv_rt/Hk_rt.
-template <int HV_CT, int HK_CT>
+template <int HV_CT, int HK_CT, bool HALF_V = false>
 __global__ void __launch_bounds__(128, 1) tilelang_fused_chunk_gdr_fwd_kernel_kernel(const half_t* __restrict__ a, const float* __restrict__ b, const int* __restrict__ chunk_offsets, const int* __restrict__ cu_seqlens, const float* __restrict__ g, const float* __restrict__ h0, float* __restrict__ ht, const half_t* __restrict__ k, half_t* __restrict__ o, const half_t* __restrict__ q, const half_t* __restrict__ v, int batch_size, int num_tokens, int raw_batch_size, int Hv_rt, int Hk_rt) {
   const int Hv = HV_CT > 0 ? HV_CT : Hv_rt;
   const int Hk = HK_CT > 0 ? HK_CT : Hk_rt;
@@ -54,10 +54,11 @@ __global__ void __launch_bounds__(128, 1) tilelang_fused_chunk_gdr_fwd_kernel_ke
   float o_fragment[16];
   float g_last_local[1];
   batch_idx = 0;
+  const int blk_idx = HALF_V ? ((((int) blockIdx.x) >> 1) * 4 + (((int) blockIdx.x) & 1)) : (int) blockIdx.x;
   const int hv4 = Hv * 4;                                // one CTA per (v head, DV block)
-  const int blk = ((int) blockIdx.x) % hv4;              // h * 4 + dv
+  const int blk = blk_idx % hv4;                         // h * 4 + dv
   const int h   = blk >> 2;
-  const int batch = ((int) blockIdx.x) / hv4;
+  const int batch = blk_idx / hv4;
   const int qk_head = h % Hk;
   const int64_t qk_tok_stride  = (int64_t) Hk * 128;
   const int64_t qk_iter_stride = 4 * qk_tok_stride;
@@ -76,7 +77,7 @@ __global__ void __launch_bounds__(128, 1) tilelang_fused_chunk_gdr_fwd_kernel_ke
   num_iters = (((seq_end_idx + 63) - seq_start_idx) >> 6);
   #pragma unroll
   for (int i = 0; i < 32; ++i) {
-    h_fragment[i] = h0[((((((((((((((int64_t)((int)blockIdx.x)) * (int64_t)4096) + ((((int64_t)((int)threadIdx.x)) >> (int64_t)6) * (int64_t)2048)) + (((((int64_t)i) & (int64_t)7) >> (int64_t)2) * (int64_t)1024)) + (((((int64_t)((int)threadIdx.x)) & (int64_t)15) >> (int64_t)3) * (int64_t)512)) + (((((int64_t)((int)threadIdx.x)) & (int64_t)3) >> (int64_t)1) * (int64_t)256)) + ((((int64_t)i) & (int64_t)1) * (int64_t)128)) + (((((int64_t)((int)threadIdx.x)) & (int64_t)63) >> (int64_t)5) * (int64_t)64)) + ((((int64_t)i) >> (int64_t)3) * (int64_t)16)) + (((((int64_t)((int)threadIdx.x)) & (int64_t)7) >> (int64_t)2) * (int64_t)8)) + (((((int64_t)((int)threadIdx.x)) & (int64_t)31) >> (int64_t)4) * (int64_t)4)) + (((((int64_t)i) & (int64_t)3) >> (int64_t)1) * (int64_t)2)) + (((int64_t)((int)threadIdx.x)) & (int64_t)1))];
+    h_fragment[i] = h0[((((((((((((((int64_t)blk_idx) * (int64_t)4096) + ((((int64_t)((int)threadIdx.x)) >> (int64_t)6) * (int64_t)2048)) + (((((int64_t)i) & (int64_t)7) >> (int64_t)2) * (int64_t)1024)) + (((((int64_t)((int)threadIdx.x)) & (int64_t)15) >> (int64_t)3) * (int64_t)512)) + (((((int64_t)((int)threadIdx.x)) & (int64_t)3) >> (int64_t)1) * (int64_t)256)) + ((((int64_t)i) & (int64_t)1) * (int64_t)128)) + (((((int64_t)((int)threadIdx.x)) & (int64_t)63) >> (int64_t)5) * (int64_t)64)) + ((((int64_t)i) >> (int64_t)3) * (int64_t)16)) + (((((int64_t)((int)threadIdx.x)) & (int64_t)7) >> (int64_t)2) * (int64_t)8)) + (((((int64_t)((int)threadIdx.x)) & (int64_t)31) >> (int64_t)4) * (int64_t)4)) + (((((int64_t)i) & (int64_t)3) >> (int64_t)1) * (int64_t)2)) + (((int64_t)((int)threadIdx.x)) & (int64_t)1))];
   }
   for (int i_s = 0; i_s < num_iters; ++i_s) {
     int left = ((i_s * 64) + seq_start_idx);

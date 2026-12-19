@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "sm70-common.cuh"
 
 // SM70 (Volta) chunked prefill for GATED_DELTA_NET (staged f16, TileLang/FlashQLA
 // kernels). Device kernels: gdn-chunk-sm70/gdn-chunk-*.cuh. The kernels are
@@ -25,6 +25,7 @@ struct ggml_cuda_gdn_chunk_args {
     int64_t H_k;                               // number of q/k heads
     float * dst;                               // attention output, f32 [n_tokens][H][128]
     float * h_out;                             // state after n_tokens tokens, [H][128][128]
+    int     active_v_cols = 0;                 // 0 = full 128; 64 = NemoChonk Half-V (only cols [0, 64) live)
 };
 
 // leading tokens for the chunked path (a multiple of 64, leaving >= K and >= 1 tokens for the recurrent kernel), 0 if not applicable

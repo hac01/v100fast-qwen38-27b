@@ -70,6 +70,34 @@ MODELS = {
         sizes={"ISTA-DAS-Coder": 67.1, "1.75bpw": 112.4, "2.00bpw": 128.7, "2.25bpw": 144.5, "UD-Q2_K_XL": 165.0},
         bits={"ISTA-DAS-Coder": 1.45, "1.75bpw": 1.75, "2.00bpw": 2.00, "2.25bpw": 2.25, "UD-Q2_K_XL": 2.55},
         default_quant="ISTA-DAS-Coder", profile="deepseek41", default_kv="f16", max_ctx=1048576, native_ctx=1048576),
+    "nemochonk-nano-95b": dict(
+        title="NemoChonk-Nano-95B-A7B (Mistral 5 Nano: 40 blk, 512E MXFP4, MQA GQA=16, 4H FP8 DSA, 3-tok MTP)",
+        n_layer=40, attn_every=5, attn_layers=8, hidden=3072, hidden_assumed=False, streams=3,
+        experts=512, top_k=10, params_b=95.2, expert_frac=0.81, host_table_gib=0.0, host_table=None, table_lookups=0,
+        mtp_gib=3.53, output_gib=1.6, draft_tokens=3, accept=2.8,
+        kv_q=2 * 1 * 256 * 2, kv_u=256, gdn_state_mib=6.0,
+        # Real-world sizes from unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF and
+        # AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF (converted from decimal GB to GiB).
+        sizes={
+            "IQ1_S": 21.9, "IQ2_S": 26.8, "IQ2_XXS": 27.0, "IQ2_M": 32.3,
+            "Q3_K_M": 44.3, "UD-Q4_K_XL": 49.7, "MXFP4_MOE": 49.7, "MXFP4": 49.7,
+            "UD-Q8_K_XL": 54.0, "Q4_K_M": 55.0, "IQ3_S": 44.0, "IQ2_XS": 32.0,
+        },
+        bits={
+            "IQ1_S": 1.97, "IQ2_S": 2.41, "IQ2_XXS": 2.43, "IQ2_M": 2.91,
+            "Q3_K_M": 3.99, "UD-Q4_K_XL": 4.48, "MXFP4_MOE": 4.48, "MXFP4": 4.48,
+            "UD-Q8_K_XL": 4.87, "Q4_K_M": 4.96, "IQ3_S": 3.44, "IQ2_XS": 2.43, "Q8_0": 8.5,
+        },
+        default_quant="UD-Q4_K_XL", profile="nemochonk-nano", default_kv="f16", max_ctx=1048576, native_ctx=1048576),
+    "nemochonk-flash-422b": dict(
+        title="NemoChonk-Flash-422B-A24B (Mistral 5 Flash: 52 blk, 512E MXFP4, MQA GQA=32, 8H FP8 DSA, 3-tok MTP)",
+        n_layer=52, attn_every=4, attn_layers=12, hidden=5632, hidden_assumed=False, streams=3,
+        experts=512, top_k=10, params_b=422.0, expert_frac=0.89, host_table_gib=0.0, host_table=None, table_lookups=0,
+        mtp_gib=6.8, output_gib=2.9, draft_tokens=3, accept=2.8,
+        kv_q=2 * 1 * 256 * 2, kv_u=256, gdn_state_mib=10.0,
+        sizes={"MXFP4": 240.0, "IQ3_S": 184.0, "IQ2_XS": 136.0, "IQ1_M": 102.0},
+        bits={"MXFP4": 4.5, "IQ3_S": 3.44, "IQ2_XS": 2.43, "IQ1_M": 1.85, "Q8_0": 8.5},
+        default_quant="MXFP4", profile="nemochonk-flash", default_kv="f16", max_ctx=1048576, native_ctx=1048576),
 }
 # Not released when this was written: assume the Flash-Next shape and re-run with --gguf when it ships.
 MODELS["qwen4-flash-next"] = dict(MODELS["qwen38-flash-next"], title="Qwen4-Flash-Next (assumed Flash-Next shape)", assumed=True)
@@ -192,10 +220,17 @@ def model_from_gguf(path):
     k_len = g("attention.key_length", 256)
     v_len = g("attention.value_length", k_len)
     n_exp = g("expert_count", 0)
+    is_nemochonk = (arch == "nemochonk")
     out.update(layers=[layers[i] for i in sorted(layers)], hidden=g("embedding_length", 2048), hidden_assumed=False,
                experts=n_exp, top_k=g("expert_used_count", 0), n_layer=len(layers),
-               kv_q=n_kv_heads * (k_len + v_len) * 2, kv_u=1013 if n_exp else 0, gdn_state_mib=6.0,
-               draft_tokens=2, accept=2.4, max_ctx=int(g("context_length", 262144)), native_ctx=int(g("context_length", 262144)),
+               kv_q=n_kv_heads * (k_len + v_len) * 2,
+               kv_u=256 if is_nemochonk else (1013 if n_exp else 0),
+               gdn_state_mib=(10.0 if is_nemochonk and g("embedding_length", 0) >= 4096 else 6.0),
+               streams=3 if is_nemochonk else 4,
+               default_kv="f16" if is_nemochonk else "q8_0",
+               draft_tokens=3 if is_nemochonk else 2, accept=2.8 if is_nemochonk else 2.4,
+               max_ctx=int(g("context_length", 1048576 if is_nemochonk else 262144)),
+               native_ctx=int(g("context_length", 1048576 if is_nemochonk else 262144)),
                # rows read from the table per step: per-layer tables (PLE) once per layer, n-gram tables once
                table_lookups=48 if any("per_layer_token_embd" in t[0] for t in tensors) else (9 if out["host_table_gib"] else 0))
     return out
@@ -212,8 +247,15 @@ def model_from_preset(name, quant):
     else:
         raise SystemExit(f"unknown quant {quant} for {name}; known: {', '.join(sorted(set(p['sizes']) | set(p['bits'])))}")
     per_layer = (total - p["output_gib"] - p["mtp_gib"]) * GiB / p["n_layer"]
-    p["layers"] = [{"dense": per_layer * (1 - p["expert_frac"]), "experts": per_layer * p["expert_frac"],
-                    "attn": (i % p["attn_every"]) == p["attn_every"] - 1} for i in range(p["n_layer"])]
+    attn_cap = p.get("attn_layers", p["n_layer"])
+    attn_so_far = 0
+    layers = []
+    for i in range(p["n_layer"]):
+        is_attn = ((i % p["attn_every"]) == p["attn_every"] - 1) and (attn_so_far < attn_cap)
+        if is_attn:
+            attn_so_far += 1
+        layers.append({"dense": per_layer * (1 - p["expert_frac"]), "experts": per_layer * p["expert_frac"], "attn": is_attn})
+    p["layers"] = layers
     p.update(quant=quant, exact=False, size_known=exact_size, cpu_gib=0.0)
     return p
 
@@ -434,16 +476,23 @@ def tensor_split_plan(model, gpus, ctx, kv_type, ub, parallel):
     kv_total = kv_bytes_per_token(model, kv_type) * ctx * parallel * n_attn / GiB
     # Shared experts (~1.5% on Qwen4/Flash-Next) and indexer/MLA caches stay mirrored per card in llama-model.cpp.
     prof = model.get("profile")
-    mirrored_weights = weights * 0.015 if (prof in ("qwen4", "flashnext") and model.get("experts", 0) > 0) else 0.0
-    if prof == "deepseek41":
+    if prof in ("nemochonk", "nemochonk-nano", "nemochonk-flash"):
+        # NemoChonk uses MQA (n_kv_heads=1) + FP8 indexer K cache (both mirrored in TP) + ~2.5% shared experts
+        mirrored_weights = weights * 0.025
+        mirrored_kv = kv_total
+        split_kv = 0.0
+    elif prof == "deepseek41":
+        mirrored_weights = 0.0
         # MLA latent cache is mirrored across TP ranks (llama-model.cpp:603).
         mirrored_kv = kv_total
         split_kv = 0.0
     elif prof in ("qwen4", "flashnext"):
+        mirrored_weights = weights * 0.015 if model.get("experts", 0) > 0 else 0.0
         # QSA cache_idx_k (1 head * 128 * 2 * sizeof(type_k) = 512 B/tok/layer at f16) is mirrored; K/V heads split.
         mirrored_kv = min(kv_total, 512.0 * kv_scale * ctx * parallel * n_attn / GiB)
         split_kv = max(0.0, kv_total - mirrored_kv)
     else:
+        mirrored_weights = 0.0
         mirrored_kv = model.get("kv_u", 0) * ctx * parallel * n_attn / GiB
         split_kv = max(0.0, kv_total - mirrored_kv)
     split_total = max(0.0, weights - mirrored_weights) + split_kv
@@ -522,7 +571,8 @@ def step_traffic(model, gpus, strategy, link_mode, counts=None, tp_max_frac=None
         return dict(read_gb=sum(per_layer) / 1e9, link_us=0.0, events=0)
     if strategy == "layer":
         hops = sum(1 for c in counts if c) - 1
-        act = m * hidden * 4 * 4               # 4 hyper-connection streams, f32
+        n_streams = model.get("streams", 4)
+        act = m * hidden * n_streams * 4       # 3 wide-residual (NemoChonk) or 4 HC streams, f32
         return dict(read_gb=sum(per_layer) / 1e9, link_us=hops * (HOP_US + act / (slow * 1e3)), events=hops)
     n_ar = 2 * len(model["layers"])
     frac = tp_max_frac if tp_max_frac is not None else (1.0 / len(gpus))
@@ -534,7 +584,8 @@ def prefill_link_ms(model, gpus, strategy, ub, counts=None):
     slow = min(PCIE_GBS.get((g["gen"], g["width"]), 6.0) for g in gpus)
     if strategy == "layer":
         hops = sum(1 for c in counts if c) - 1
-        return hops * ub * hidden * 4 * 4 / (slow * 1e6)
+        n_streams = model.get("streams", 4)
+        return hops * ub * hidden * n_streams * 4 / (slow * 1e6)
     if strategy == "tensor":
         n = len(gpus)
         vol = 2 * len(model["layers"]) * ub * hidden * 2 * 2 * (n - 1) / n   # ring all-reduce, f16
@@ -556,6 +607,8 @@ def plan(a):
             model["profile"] = "deepseek41"
             if model.get("host_table_gib", 0.0) > 40.0:
                 model["default_table"] = "nvme"
+        elif arch == "nemochonk":
+            model["profile"] = "nemochonk-flash" if model.get("hidden", 0) >= 4096 else "nemochonk-nano"
         else:
             model["profile"] = None
     else:

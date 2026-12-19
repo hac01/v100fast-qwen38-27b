@@ -40,7 +40,7 @@
 //     put every row on one bank — ncu measured ~21 replays/instruction).
 #pragma once
 
-#include "common.cuh"
+#include "sm70-common.cuh"
 
 #include <cuda_fp16.h>
 #include <math_constants.h>

@@ -1,5 +1,5 @@
 #pragma once
-#include "common.cuh"
+#include "sm70-common.cuh"
 #include <cuda_fp16.h>
 #include <cstdint>
 

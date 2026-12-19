@@ -3,7 +3,7 @@
 // the general quantized kernels handle as three launches (quantize, multiply, fixup).
 #pragma once
 
-#include "common.cuh"
+#include "sm70-common.cuh"
 
 // Returns true if it computed dst = src0 * src1. Off with LLAMA_SM70_Q8_SMALL=0.
 bool ggml_cuda_q8_small_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

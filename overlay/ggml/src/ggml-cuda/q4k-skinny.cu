@@ -6,7 +6,7 @@
 // (MIT) and its block-scale adaptation in haohervchb/sglang-V100. See LICENSE.v100-skinny in
 // this directory and docs/design/v106-q4k-skinny.md for the layout and the numeric analysis.
 
-#include "common.cuh"
+#include "sm70-common.cuh"
 #include "convert.cuh"
 #include "q-skinny-common.cuh"
 #include "q4k-skinny.cuh"

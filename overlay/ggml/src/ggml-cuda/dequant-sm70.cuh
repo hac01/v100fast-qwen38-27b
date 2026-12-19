@@ -20,7 +20,7 @@
 #pragma once
 
 #include "convert.cuh"
-#include "common.cuh"
+#include "sm70-common.cuh"
 
 #include <cuda_fp16.h>
 #include <type_traits>

@@ -4,7 +4,7 @@
 // execution layout is derived from dnv2003/v100-skinny (MIT) and its block-scale adaptation
 // in haohervchb/sglang-V100. See LICENSE.v100-skinny in this directory.
 
-#include "common.cuh"
+#include "sm70-common.cuh"
 #include "convert.cuh"
 #include "q-skinny-common.cuh"
 #include "q8-skinny.cuh"

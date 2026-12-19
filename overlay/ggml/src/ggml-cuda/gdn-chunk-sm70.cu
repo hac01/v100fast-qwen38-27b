@@ -11,7 +11,7 @@
 // cannot compile CuTe/CUTLASS. This file is only used by the CUDA backend.
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-#include "common.cuh"
+#include "sm70-common.cuh"
 #include "gdn-chunk-sm70.cuh"
 
 #include "gdn-chunk-sm70/gdn-chunk-cumsum.cuh"
@@ -60,7 +60,7 @@ __global__ void gdn_chunk_prep_kernel(
         const int64_t sv1, const int64_t sv2,
         const int n, const bool l2norm,
         const float eps_q, const float scale_q, const float eps_k, const float scale_k,
-        const int H_k, const int H_v) {
+        const int H_k, const int H_v, const bool half_v) {
     const int64_t n_q = (int64_t) n * H_k;
     const int64_t n_k = n_q + (int64_t) n * H_k;
 
@@ -69,6 +69,10 @@ __global__ void gdn_chunk_prep_kernel(
         return;
     }
     const int lane = threadIdx.x % GDN_CHUNK_SM70_WARP;
+    const bool is_v_half = half_v && (warp_id >= n_k);
+    if (is_v_half && lane >= 16) {
+        return;
+    }
 
     const float * src;
     half_t      * dst;
@@ -117,6 +121,16 @@ __global__ void gdn_chunk_prep_kernel(
         return;
     }
 
+    if (is_v_half) {
+        // Unaligned fallback for half_v: each of lanes 0..15 handles 4 contiguous elements covering [0, 64).
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int c = lane * 4 + r;
+            dst[c] = half_t(src[c]);
+        }
+        return;
+    }
+
     float x[GDN_CHUNK_SM70_D / GDN_CHUNK_SM70_WARP];
 #pragma unroll
     for (int r = 0; r < GDN_CHUNK_SM70_D / GDN_CHUNK_SM70_WARP; r++) {
@@ -162,19 +176,53 @@ __global__ void gdn_chunk_store_vec8_kernel(const uint4 * __restrict__ src, floa
     }
 }
 
+// Half-V store: copies only columns [0, 64) of each 128-col head (cuts store HBM2 traffic in half for NemoChonk GDP).
+__global__ void gdn_chunk_store_half_v_vec8_kernel(const uint4 * __restrict__ src, float4 * __restrict__ dst, const int64_t n_rows) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_rows * 8) {
+        const int64_t row = i >> 3;
+        const int64_t c8  = i & 7;
+        const int64_t idx = row * 16 + c8;
+        const uint4 pk = src[idx];
+        const float2 f01 = __half22float2(*reinterpret_cast<const half2 *>(&pk.x));
+        const float2 f23 = __half22float2(*reinterpret_cast<const half2 *>(&pk.y));
+        const float2 f45 = __half22float2(*reinterpret_cast<const half2 *>(&pk.z));
+        const float2 f67 = __half22float2(*reinterpret_cast<const half2 *>(&pk.w));
+        dst[2 * idx + 0] = make_float4(f01.x, f01.y, f23.x, f23.y);
+        dst[2 * idx + 1] = make_float4(f45.x, f45.y, f67.x, f67.y);
+    }
+}
+
+__global__ void gdn_chunk_store_half_v_kernel(const half2 * __restrict__ src, float2 * __restrict__ dst, const int64_t n_rows) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_rows * 32) {
+        const int64_t row = i >> 5;
+        const int64_t c2  = i & 31;
+        const int64_t idx = row * 64 + c2;
+        dst[idx] = __half22float2(src[idx]);
+    }
+}
+
 // kkt_solve + fused forward. HV/HK > 0 instantiate the kernels with compile-time head counts.
 template <int HV, int HK>
 static void gdn_chunk_launch_kkt_fwd(half_t * a, const ggml_cuda_gdn_chunk_args & args, int * chunk_indices, int * chunk_offsets,
         int * cu_seqlens, float * gcum, half_t * k16, half_t * o16, half_t * q16, half_t * v16,
-        const int num_chunks, const int n, const int H, const int Hk, cudaStream_t stream) {
+        const int num_chunks, const int n, const int H, const int Hk, const bool half_v, cudaStream_t stream) {
     tilelang_kkt_solve_kernel_kernel<HV, HK><<<num_chunks * H, 128, GDN_CHUNK_SM70_SMEM_KKT, stream>>>(
         a, args.beta, chunk_indices, cu_seqlens, k16, num_chunks, n, 1, H, Hk);
     CUDA_CHECK(cudaGetLastError());
 
-    CUDA_SET_SHARED_MEMORY_LIMIT((tilelang_fused_chunk_gdr_fwd_kernel_kernel<HV, HK>), GDN_CHUNK_SM70_SMEM_FWD);
-    tilelang_fused_chunk_gdr_fwd_kernel_kernel<HV, HK><<<H * 4, 128, GDN_CHUNK_SM70_SMEM_FWD, stream>>>(
-        a, args.beta, chunk_offsets, cu_seqlens, gcum, args.s0, args.h_out,
-        k16, o16, q16, v16, 1, n, 1, H, Hk);
+    if (half_v) {
+        CUDA_SET_SHARED_MEMORY_LIMIT((tilelang_fused_chunk_gdr_fwd_kernel_kernel<HV, HK, true>), GDN_CHUNK_SM70_SMEM_FWD);
+        tilelang_fused_chunk_gdr_fwd_kernel_kernel<HV, HK, true><<<H * 2, 128, GDN_CHUNK_SM70_SMEM_FWD, stream>>>(
+            a, args.beta, chunk_offsets, cu_seqlens, gcum, args.s0, args.h_out,
+            k16, o16, q16, v16, 1, n, 1, H, Hk);
+    } else {
+        CUDA_SET_SHARED_MEMORY_LIMIT((tilelang_fused_chunk_gdr_fwd_kernel_kernel<HV, HK, false>), GDN_CHUNK_SM70_SMEM_FWD);
+        tilelang_fused_chunk_gdr_fwd_kernel_kernel<HV, HK, false><<<H * 4, 128, GDN_CHUNK_SM70_SMEM_FWD, stream>>>(
+            a, args.beta, chunk_offsets, cu_seqlens, gcum, args.s0, args.h_out,
+            k16, o16, q16, v16, 1, n, 1, H, Hk);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -231,12 +279,14 @@ void ggml_cuda_gdn_chunk_sm70(ggml_backend_cuda_context & ctx, const ggml_cuda_g
     gdn_chunk_meta_kernel<<<1, 128, 0, stream>>>(cu_seqlens, chunk_offsets, chunk_indices, (int) n, num_chunks);
     CUDA_CHECK(cudaGetLastError());
 
+    const bool half_v = (args.active_v_cols == 64);
+
     const int64_t n_rows  = n * (Hk + Hk + H);
     const unsigned int n_warps = (unsigned int) ((n_rows + 3) / 4);
     gdn_chunk_prep_kernel<<<n_warps, 128, 0, stream>>>(
         args.q, args.k, args.v, q16.get(), k16.get(), v16.get(),
         args.sq1, args.sq2, args.sk1, args.sk2, args.sv1, args.sv2,
-        (int) n, args.l2norm, args.eps_q, args.scale_q, args.eps_k, args.scale_k, Hk, H);
+        (int) n, args.l2norm, args.eps_q, args.scale_q, args.eps_k, args.scale_k, Hk, H, half_v);
     CUDA_CHECK(cudaGetLastError());
 
     if (H == 12 && Hk == 4) {
@@ -257,30 +307,59 @@ void ggml_cuda_gdn_chunk_sm70(ggml_backend_cuda_context & ctx, const ggml_cuda_g
         const char * e = getenv("LLAMA_SM70_GDN_H32");
         return e == nullptr || e[0] != '0';
     }();
+    static const bool gdn_h24_on = [] {
+        const char * e = getenv("LLAMA_SM70_GDN_H24");
+        return e == nullptr || e[0] != '0';
+    }();
+    static const bool gdn_h40_on = [] {
+        const char * e = getenv("LLAMA_SM70_GDN_H40");
+        return e == nullptr || e[0] != '0';
+    }();
     if (H == 12 && Hk == 4) {
         gdn_chunk_launch_kkt_fwd<12, 4>(a.get(), args, chunk_indices, chunk_offsets, cu_seqlens, gcum.get(),
-            k16.get(), o16.get(), q16.get(), v16.get(), num_chunks, (int) n, H, Hk, stream);
+            k16.get(), o16.get(), q16.get(), v16.get(), num_chunks, (int) n, H, Hk, half_v, stream);
     } else if (gdn_h48_on && H == 48 && Hk == 16) {
         gdn_chunk_launch_kkt_fwd<48, 16>(a.get(), args, chunk_indices, chunk_offsets, cu_seqlens, gcum.get(),
-            k16.get(), o16.get(), q16.get(), v16.get(), num_chunks, (int) n, H, Hk, stream);
+            k16.get(), o16.get(), q16.get(), v16.get(), num_chunks, (int) n, H, Hk, half_v, stream);
     } else if (gdn_h32_on && H == 32 && Hk == 16) {
         gdn_chunk_launch_kkt_fwd<32, 16>(a.get(), args, chunk_indices, chunk_offsets, cu_seqlens, gcum.get(),
-            k16.get(), o16.get(), q16.get(), v16.get(), num_chunks, (int) n, H, Hk, stream);
+            k16.get(), o16.get(), q16.get(), v16.get(), num_chunks, (int) n, H, Hk, half_v, stream);
+    } else if (gdn_h24_on && H == 24 && Hk == 24) {
+        gdn_chunk_launch_kkt_fwd<24, 24>(a.get(), args, chunk_indices, chunk_offsets, cu_seqlens, gcum.get(),
+            k16.get(), o16.get(), q16.get(), v16.get(), num_chunks, (int) n, H, Hk, half_v, stream);
+    } else if (gdn_h40_on && H == 40 && Hk == 40) {
+        gdn_chunk_launch_kkt_fwd<40, 40>(a.get(), args, chunk_indices, chunk_offsets, cu_seqlens, gcum.get(),
+            k16.get(), o16.get(), q16.get(), v16.get(), num_chunks, (int) n, H, Hk, half_v, stream);
     } else {
         gdn_chunk_launch_kkt_fwd<0, 0>(a.get(), args, chunk_indices, chunk_offsets, cu_seqlens, gcum.get(),
-            k16.get(), o16.get(), q16.get(), v16.get(), num_chunks, (int) n, H, Hk, stream);
+            k16.get(), o16.get(), q16.get(), v16.get(), num_chunks, (int) n, H, Hk, half_v, stream);
     }
 
-    const int64_t n2 = n * H * (GDN_CHUNK_SM70_D / 2);
-    if ((n2 & 3) == 0 && ((((uintptr_t) o16.get()) | ((uintptr_t) args.dst)) & 15u) == 0) {
-        const int64_t n8 = n2 >> 2;
-        const unsigned int n_blocks = (unsigned int) ((n8 + 255) / 256);
-        gdn_chunk_store_vec8_kernel<<<n_blocks, 256, 0, stream>>>(
-            reinterpret_cast<const uint4 *>(o16.get()), reinterpret_cast<float4 *>(args.dst), n8);
+    if (half_v) {
+        const int64_t n_vrows = n * H;
+        if (((((uintptr_t) o16.get()) | ((uintptr_t) args.dst)) & 15u) == 0) {
+            const int64_t n_items = n_vrows * 8;
+            const unsigned int n_blocks = (unsigned int) ((n_items + 255) / 256);
+            gdn_chunk_store_half_v_vec8_kernel<<<n_blocks, 256, 0, stream>>>(
+                reinterpret_cast<const uint4 *>(o16.get()), reinterpret_cast<float4 *>(args.dst), n_vrows);
+        } else {
+            const int64_t n_items = n_vrows * 32;
+            const unsigned int n_blocks = (unsigned int) ((n_items + 255) / 256);
+            gdn_chunk_store_half_v_kernel<<<n_blocks, 256, 0, stream>>>(
+                reinterpret_cast<const half2 *>(o16.get()), reinterpret_cast<float2 *>(args.dst), n_vrows);
+        }
     } else {
-        const unsigned int n_blocks = (unsigned int) ((n2 + 255) / 256);
-        gdn_chunk_store_kernel<<<n_blocks, 256, 0, stream>>>(
-            reinterpret_cast<const half2 *>(o16.get()), reinterpret_cast<float2 *>(args.dst), n2);
+        const int64_t n2 = n * H * (GDN_CHUNK_SM70_D / 2);
+        if ((n2 & 3) == 0 && ((((uintptr_t) o16.get()) | ((uintptr_t) args.dst)) & 15u) == 0) {
+            const int64_t n8 = n2 >> 2;
+            const unsigned int n_blocks = (unsigned int) ((n8 + 255) / 256);
+            gdn_chunk_store_vec8_kernel<<<n_blocks, 256, 0, stream>>>(
+                reinterpret_cast<const uint4 *>(o16.get()), reinterpret_cast<float4 *>(args.dst), n8);
+        } else {
+            const unsigned int n_blocks = (unsigned int) ((n2 + 255) / 256);
+            gdn_chunk_store_kernel<<<n_blocks, 256, 0, stream>>>(
+                reinterpret_cast<const half2 *>(o16.get()), reinterpret_cast<float2 *>(args.dst), n2);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

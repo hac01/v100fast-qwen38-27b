@@ -246,6 +246,64 @@ class Placement(unittest.TestCase):
         self.assertEqual(p["flags"][p["flags"].index("--draft-device") + 1], "CUDA0")
         self.assertLess(p["tp_plan"]["max_frac"], 0.40)
 
+    def test_nemochonk_nano_mxfp4_fits_four_cards_no_cpu_moe(self):
+        p = gpu_plan.plan(args(model="nemochonk-nano-95b", quant="MXFP4", ctx=262144, kv_type="f16",
+                               gpus="32,16,16,16", ram_gib=64.0))
+        self.assertEqual(p["strategy"], "layer")
+        self.assertEqual(p["n_cpu_moe"], 0)
+        self.assertIn("--profile", p["flags"])
+        self.assertIn("nemochonk-nano", p["flags"])
+        self.assertEqual(sum(p["counts"]), 40)
+        self.assertEqual(sum(l["attn"] for l in p["model"]["layers"]), 8)
+
+    def test_nemochonk_nano_reaches_1m_f16_on_five_cards(self):
+        best, limit = gpu_plan.longest_context(args(model="nemochonk-nano-95b", quant="MXFP4",
+                                                    kv_type="f16", gpus="32,16,16,16,16"))
+        self.assertEqual(limit, 1048576)
+        self.assertEqual(best, 1048576)
+
+    def test_nemochonk_flash_iq3s_fits_eight_v100_32gb_and_mxfp4_offloads_few(self):
+        p_iq3 = gpu_plan.plan(args(model="nemochonk-flash-422b", quant="IQ3_S", ctx=262144, kv_type="f16",
+                                   gpus="32,32,32,32,32,32,32,32", ram_gib=128.0))
+        self.assertEqual(p_iq3["strategy"], "layer")
+        self.assertEqual(p_iq3["n_cpu_moe"], 0)
+        self.assertIn("nemochonk-flash", p_iq3["flags"])
+        self.assertEqual(sum(p_iq3["counts"]), 52)
+        self.assertEqual(sum(l["attn"] for l in p_iq3["model"]["layers"]), 12)
+        p_mx = gpu_plan.plan(args(model="nemochonk-flash-422b", quant="MXFP4", ctx=262144, kv_type="f16",
+                                  gpus="32,32,32,32,32,32,32,32", ram_gib=128.0))
+        self.assertEqual(p_mx["strategy"], "layer")
+        self.assertGreater(p_mx["n_cpu_moe"], 0)
+        self.assertLessEqual(p_mx["n_cpu_moe"], 10)
+
+    def test_nemochonk_flash_offloads_on_five_card_rig(self):
+        p = gpu_plan.plan(args(model="nemochonk-flash-422b", quant="IQ2_XS", ctx=131072, kv_type="f16",
+                               gpus="32,16,16,16,16", ram_gib=128.0))
+        self.assertEqual(p["strategy"], "layer")
+        self.assertGreater(p["n_cpu_moe"], 0)
+        self.assertLessEqual(p["ram_need"], 128.0)
+
+    def test_nemochonk_gguf_arch_detection(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, hidden, expected_prof in [("nano.gguf", 3072, "nemochonk-nano"),
+                                                ("flash.gguf", 5632, "nemochonk-flash")]:
+                p_path = os.path.join(d, name)
+                kv = {"general.architecture": "nemochonk", "general.name": name,
+                      "nemochonk.embedding_length": hidden,
+                      "nemochonk.expert_count": 512, "nemochonk.expert_used_count": 10,
+                      "nemochonk.attention.head_count_kv": 1, "nemochonk.attention.key_length": 256,
+                      "nemochonk.context_length": 1048576}
+                t = [("token_embd.weight", [hidden, 262144], 500_000),
+                     ("blk.0.ffn_up_exps.weight", [768, 4096, 512], 3_000_000),
+                     ("blk.0.attn_k.weight", [hidden, 256], 100_000),
+                     ("output.weight", [hidden, 262144], 300_000)]
+                write_gguf(p_path, kv, t)
+                res = gpu_plan.plan(args(gguf=p_path, model=None, gpus="32,16,16,16"))
+                self.assertEqual(res["model"]["profile"], expected_prof)
+                self.assertEqual(res["model"]["kv_q"], 1024)
+                self.assertEqual(res["model"]["kv_u"], 256)
+                self.assertEqual(res["model"]["streams"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
